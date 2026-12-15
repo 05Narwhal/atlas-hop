@@ -46,6 +46,7 @@ pub mod discover;
 pub mod error;
 pub mod frame;
 pub mod fsx;
+pub mod interrupted;
 pub mod journal;
 pub mod manifest;
 pub mod names;

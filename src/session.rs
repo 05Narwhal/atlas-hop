@@ -26,6 +26,9 @@ pub enum HopError {
     Cancelled,
     /// The peer cancelled.
     PeerCancelled,
+    /// The other device refused this one before any transfer: it has not paired
+    /// with this device (or forgot it), or it is not receiving. Pair again.
+    NotPaired,
     /// The receiver said no.
     Declined,
     /// The receiver cannot take a transfer now.
@@ -50,6 +53,9 @@ impl std::fmt::Display for HopError {
             Self::Connection(e) => write!(f, "connection lost: {e}"),
             Self::Cancelled => f.write_str("cancelled"),
             Self::PeerCancelled => f.write_str("the other device cancelled"),
+            Self::NotPaired => f.write_str(
+                "the other device does not know this one or is not receiving: pair again",
+            ),
             Self::Declined => f.write_str("the other device declined"),
             Self::Busy => f.write_str("the other device is busy"),
             Self::BadChunk => f.write_str("a chunk did not match its hash"),
@@ -75,12 +81,27 @@ impl From<std::io::Error> for HopError {
     }
 }
 
+/// TLS alert 40, sent by a receiver whose policy refuses our certificate.
+const TLS_ALERT_HANDSHAKE_FAILURE: u8 = 40;
+
 fn from_connection(e: &quinn::ConnectionError) -> HopError {
     match e {
         quinn::ConnectionError::ApplicationClosed(c)
             if c.error_code == quinn::VarInt::from_u32(CLOSE_CANCELLED) =>
         {
             HopError::PeerCancelled
+        }
+        quinn::ConnectionError::ApplicationClosed(c)
+            if c.error_code == quinn::VarInt::from_u32(CLOSE_REFUSED) =>
+        {
+            HopError::NotPaired
+        }
+        // A receiver that only admits paired devices fails the TLS handshake
+        // for any other (alert 40, "handshake failure"): the same answer.
+        quinn::ConnectionError::ConnectionClosed(c)
+            if c.error_code == quinn::TransportErrorCode::crypto(TLS_ALERT_HANDSHAKE_FAILURE) =>
+        {
+            HopError::NotPaired
         }
         other => HopError::Connection(other.to_string()),
     }
@@ -276,3 +297,6 @@ pub(crate) async fn write_raw(
 pub const CLOSE_CANCELLED: u32 = 1;
 /// The application close code for a finished transfer.
 pub const CLOSE_DONE: u32 = 0;
+/// The application close code for "this device is not allowed to do that":
+/// not paired there, or the other device is not receiving.
+pub const CLOSE_REFUSED: u32 = 3;

@@ -124,6 +124,12 @@ The receiver's policy comes from the volume it writes to (the engine's capabilit
 
 mDNS service `_hop._udp.local.`, instance name 8 random hex characters (the device name is not in the instance name). TXT: `v=1`, `fp=<first 16 bytes of the fingerprint, hex>`, and `n=<device name>` only when the visibility is *everyone*. The port is in SRV. TXT is hostile input (`discover::parse_txt`: version must be 1, `fp` exactly 32 hex digits, `n` a valid name; anything else is ignored), the table holds at most 256 devices, addresses that cannot be dialled (unspecified, multicast, broadcast, IPv6 link-local) are dropped, and the announcement is only a hint: a trusted device is shown under the name in the trust store and every connection is pinned to the whole stored fingerprint. A device that announces no name and is not trusted is not listed. The Windows firewall rule for the app (inbound UDP, Private and Domain profiles, per program because the port is chosen by the system and mDNS needs 5353) is `tools/y5/hop-firewall.ps1` in the app repository.
 
+## Interrupted transfers and refusals (H2 follow-up)
+
+**Clean-up.** An interrupted receive keeps `.hop-<id>` (journal and large partial files), `.hop-<id>.lock` and, for one-chunk files, `.hop-<id>-<n>.part` beside the final names. `interrupted::list(dest)` lists the state folders no running session holds (it looks at the lock the receive takes, and never creates one); `interrupted::discard(dest, id)` takes that lock (a live session means `Busy`), removes the folder, the parts (a bounded walk of `dest`: no links, 64 levels, 2 million entries, never into another transfer's state) and the lock file. Finished files are never touched. Nothing runs by itself; the app offers it (H3).
+
+**Refusals.** A close code 3 from the receiver (not paired there, or receiving is off) and a TLS handshake failure alert 40 (a trusted-only receiver refusing our certificate) both surface as `HopError::NotPaired`: the app says "pair again".
+
 ## Limits that apply to everything
 
 Every length, count and index from the network is checked before use; arithmetic on them is checked; parsers return `Error` and never panic (clippy's `indexing_slicing`, `arithmetic_side_effects`, `unwrap_used`, `expect_used` and `panic` are denied for the library); there is no `unsafe`. A frame is never allocated from its claimed length before the cap check.
@@ -131,4 +137,4 @@ Every length, count and index from the network is checked before use; arithmetic
 ## Open
 
 - Internet reach (a later phase on the same protocol): a rendezvous and relay are out of scope for Y5.
-- A real multicast test of `discover::Discovery` across two machines (H4; the unit tests cover the pure parts and nothing here opens multicast sockets, which would raise a firewall prompt on a dev PC).
+- Discovery across two machines (H4). `tests/discovery.rs` (ignored by default: it raises a firewall prompt) runs two instances on one PC over real multicast; it was run under a test-named firewall rule through the admin runner.

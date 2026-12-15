@@ -284,7 +284,22 @@ fn a_forgotten_device_is_refused_on_its_next_connection() {
         .send(&b.svc.fingerprint(), b.addr, &[source("t5b")])
         .unwrap()
         .wait();
-    assert!(r.is_err(), "forgotten: {r:?}");
+    assert!(matches!(r, Err(HopError::NotPaired)), "forgotten: {r:?}");
+}
+
+#[test]
+fn a_sender_the_other_side_forgot_is_told_to_pair_again() {
+    let a = peer("p", Visibility::Everyone, Ui::new(true, Decision::Accept));
+    let b = peer("q", Visibility::Everyone, Ui::new(true, Decision::Accept));
+    pair(&a, &b);
+    assert!(b.svc.store().forget(&a.svc.fingerprint()).unwrap());
+    let r = a
+        .svc
+        .send(&b.svc.fingerprint(), b.addr, &[source("t5c")])
+        .unwrap()
+        .wait();
+    assert!(matches!(r, Err(HopError::NotPaired)), "{r:?}");
+    assert!(entries(&b.dest).is_empty());
 }
 
 #[test]

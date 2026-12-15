@@ -44,8 +44,7 @@ use crate::trust::{TrustStore, TrustedDevice, Visibility};
 const ROUTING_SLOTS: usize = 16;
 /// How long a connection has to show its first frame.
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
-/// The application close code for "you are not allowed to do that".
-pub const CLOSE_REFUSED: u32 = 3;
+pub use crate::session::CLOSE_REFUSED;
 
 /// The user's answer to an offer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
