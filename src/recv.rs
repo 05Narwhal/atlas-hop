@@ -42,7 +42,7 @@ use crate::{PROTOCOL_VERSION, chunk_count, chunk_len, file_hash};
 /// Chunks being received or written at once, over all streams: bounds memory
 /// (each is up to 4 MiB) and, by not reading a stream when it is full, applies
 /// QUIC's flow control to the sender.
-const IN_FLIGHT_CHUNKS: usize = 16;
+const IN_FLIGHT_CHUNKS: usize = 32;
 /// Chunk bytes written between `fsync`s of the journal.
 const JOURNAL_SYNC_EVERY: u64 = 64 * 1024 * 1024;
 
@@ -163,11 +163,58 @@ struct Shared {
     progress: Arc<Progress>,
     sem: Arc<Semaphore>,
     made_dirs: Mutex<HashSet<PathBuf>>,
+    /// The transfer id's hex prefix, in the names of beside-the-file parts.
+    tag: String,
 }
 
 impl Shared {
+    /// Where a file's bytes are kept until it is verified. A file of one chunk
+    /// (4 MiB or less) is written **beside its final place** under a name only
+    /// Hop makes (`.hop-<id>-<n>.part`) and renamed when verified: measured on
+    /// 50,000 files, the same-folder rename is cheap, while moving each file
+    /// in from a shared state folder was not (concurrent renames out of one
+    /// big folder cost NTFS about 5 ms each). A larger file lives in the state
+    /// folder with the journal, preallocated, and is renamed in when verified.
     fn part_path(&self, file: u32) -> PathBuf {
+        let small = self
+            .manifest
+            .file(file)
+            .is_some_and(|e| chunk_count(e.size) <= 1);
+        if small && let Some(f) = self.final_path(file) {
+            let name = format!(".hop-{}-{file}.part", self.tag);
+            return f
+                .parent()
+                .map_or_else(|| PathBuf::from(&name), |p| p.join(&name));
+        }
         self.state_dir.join(format!("{file}.part"))
+    }
+
+    /// Creates `final_path`'s folder once per folder.
+    fn ensure_parent(&self, final_path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = final_path.parent() {
+            let first = self
+                .made_dirs
+                .lock()
+                .map(|mut d| d.insert(parent.to_owned()))
+                .unwrap_or(true);
+            if first {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes the beside-the-file parts of single-chunk files that never
+    /// finished (a cancel: finished files stay, partial ones go). Only names
+    /// Hop made are ever removed.
+    fn sweep_small_parts(&self) {
+        for (i, slot) in self.files.iter().enumerate() {
+            let Ok(file) = u32::try_from(i) else { break };
+            let unfinished = slot.lock().is_ok_and(|s| !s.finished && s.chunks <= 1);
+            if unfinished {
+                let _ = std::fs::remove_file(self.part_path(file));
+            }
+        }
     }
 
     fn final_path(&self, file: u32) -> Option<PathBuf> {
@@ -231,15 +278,19 @@ impl Shared {
                 return Ok(());
             }
             if st.part.is_none() {
+                let small = st.chunks <= 1;
+                if small && let Some(fp) = self.final_path(file) {
+                    self.ensure_parent(&fp)?;
+                }
                 let f = OpenOptions::new()
                     .read(true)
                     .write(true)
                     .create(true)
-                    .truncate(false)
+                    .truncate(small)
                     .open(self.part_path(file))?;
-                // Preallocate: the size is final, and a long write run does
-                // not fragment or grow the file a chunk at a time.
-                if f.metadata()?.len() != st.size {
+                // Preallocate a large file: the size is final, and a long write
+                // run does not fragment or grow it a chunk at a time.
+                if !small && f.metadata()?.len() != st.size {
                     f.set_len(st.size)?;
                 }
                 st.part = Some(Arc::new(f));
@@ -320,13 +371,14 @@ impl Shared {
         let part = match part {
             Some(p) => p,
             // An empty file never had a chunk to open its part file.
-            None => Arc::new(
+            None => Arc::new({
+                self.ensure_parent(&final_path)?;
                 OpenOptions::new()
                     .write(true)
                     .create(true)
                     .truncate(true)
-                    .open(self.part_path(file))?,
-            ),
+                    .open(self.part_path(file))?
+            }),
         };
         let got = file_hash(hashes.iter());
         if Some(got) != want {
@@ -345,16 +397,7 @@ impl Shared {
             let _ = part.set_modified(time_from_ms(entry.mtime_ms));
         }
         drop(part);
-        if let Some(parent) = final_path.parent() {
-            let first = self
-                .made_dirs
-                .lock()
-                .map(|mut d| d.insert(parent.to_owned()))
-                .unwrap_or(true);
-            if first {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
+        self.ensure_parent(&final_path)?;
         std::fs::rename(self.part_path(file), &final_path)?;
         self.journal(&Record::Complete { file, hash: got })?;
         self.file_finished();
@@ -590,6 +633,10 @@ pub async fn receive(
     let shared = slots.shared.lock().ok().and_then(|s| s.clone());
     if let Some(sh) = shared {
         quiesce(&sh).await;
+        if matches!(result, Err(HopError::Cancelled | HopError::PeerCancelled)) {
+            let sh2 = sh.clone();
+            let _ = tokio::task::spawn_blocking(move || sh2.sweep_small_parts()).await;
+        }
     }
     match &result {
         Ok(_) => conn.close(CLOSE_DONE.into(), b"done"),
@@ -767,6 +814,7 @@ async fn receive_inner(
     let manifest_for_blocking = manifest.clone();
     let (sd, dest, verify) = (state_dir.clone(), opts.dest.clone(), opts.verify_finished);
     let names_b = names_list.clone();
+    let tag_b = hex(id.get(..8).unwrap_or(&[]));
     let prep = tokio::task::spawn_blocking(move || -> Result<Arc<Shared>, HopError> {
         let manifest = manifest_for_blocking;
         let journal_file = sd.join("journal");
@@ -818,6 +866,7 @@ async fn receive_inner(
             progress: progress.clone(),
             sem: Arc::new(Semaphore::new(IN_FLIGHT_CHUNKS)),
             made_dirs: Mutex::new(HashSet::new()),
+            tag: tag_b,
         });
         // Folders first, so empty ones exist.
         for (i, e) in shared.manifest.entries().iter().enumerate() {

@@ -1,6 +1,6 @@
-# atlas-hop design (H0 note, 2026-12-15)
+# atlas-hop design (H0 note 2026-12-15, H1 update 2026-12-15)
 
-Hop moves files between two copies of Disk Atlas, on any platform, over the same network first. The goals, from Julian: as fast as the link allows, resumes after any interruption, encrypted, any size. H0 builds the wire frames, the manifest and the name rules (everything that reads hostile bytes) and fixes the design of the rest. H1 to H4 build on it. This note refines the plan's design points in four places, listed under "Refinements"; nothing in the plan is reversed.
+Hop moves files between two copies of Disk Atlas, on any platform, over the same network first. The goals, from Julian: as fast as the link allows, resumes after any interruption, encrypted, any size. H0 built the wire frames, the manifest and the name rules (everything that reads hostile bytes). H1 built the transfer engine, the resume journal and pinned TLS (this note's "Transfer engine" section). Discovery, pairing and trust (H2) and the app (H3) build on it. This note refines the plan's design points in four places, listed under "Refinements"; nothing in the plan is reversed.
 
 ## Layers
 
@@ -16,15 +16,17 @@ journal     per-file verified-chunk record, resume          (H1)
 
 | Crate | Version checked 2026-12-15 | Licence | Use | Decision |
 |---|---|---|---|---|
-| `quinn` | 0.11.12 | MIT OR Apache-2.0 | QUIC | Already in the app's `Cargo.lock`: no new compile cost. H1 adds it. |
-| `rustls` | 0.23 | Apache-2.0 OR ISC OR MIT | TLS 1.3, certificate pinning, exporter | Already in the lock. |
-| `ring` | 0.17.14 | Apache-2.0 AND ISC | rustls crypto provider | **Chosen**: already in the lock, GPL-compatible. `aws-lc-rs` 1.20 (ISC AND Apache-2.0 OR ISC; `aws-lc-sys` adds MIT and BSD-3-Clause) is also GPL-compatible but is a second C crypto build, so it is not used. |
-| `rcgen` | 0.14.12 | MIT OR Apache-2.0 | Self-signed certificate, Ed25519 key | **Replaces `ed25519-dalek`**: the identity key *is* the TLS certificate key, so no second signature library is needed. `ed25519-dalek` 3.0.0 (BSD-3-Clause) stays out. |
-| `blake3` | 1.8.7 | CC0-1.0 OR Apache-2.0 | Chunk, file and fingerprint hashes | H1. Multithreaded hashing (`update_rayon` or `Hasher::update_mmap`) keeps hashing off the critical path. |
+| `quinn` | 0.11.12 (2026-09-14) | MIT OR Apache-2.0 | QUIC | Added in H1; already in the app's `Cargo.lock`. Features: `runtime-tokio`, `rustls-ring` only. |
+| `rustls` | 0.23.49 (0.23.46 in the app's lock: 2026-10-14) | Apache-2.0 OR ISC OR MIT | TLS 1.3, pinned certificates | Added in H1; `ring` and `std` features only. |
+| `ring` | 0.17.14 (2025-03-11) | Apache-2.0 AND ISC | rustls crypto provider | **Open decision (asked of Julian in H1).** Already in the app's lock, GPL-compatible, no C build. But its last release is 21 months old (rule 7 asks for 18) and rustls 0.23.48 deprecates its provider (no post-quantum key exchange). The alternative is `aws-lc-rs` 1.20 (ISC AND Apache-2.0 OR ISC; `aws-lc-sys` ISC AND Apache-2.0 AND MIT AND BSD-3-Clause, all GPL-compatible), maintained (2026-12-12), post-quantum capable, but a C build. The switch is the three feature lists in `Cargo.toml` and `tls::provider()`. |
+| `rcgen` | 0.14.12 (2026-12-07) | MIT OR Apache-2.0 | Self-signed certificate, Ed25519 key | **Replaces `ed25519-dalek`**: the identity key *is* the TLS certificate key, so no second signature library is needed. |
+| `blake3` | 1.8.9 (1.8.7: 2026-08-20) | CC0-1.0 OR Apache-2.0 | Chunk, file, manifest and id hashes | Added in H1. |
+| `tokio` | 1.54.2 (1.54.1: 2026-10-21) | MIT | The runtime quinn runs on | Added in H1; `rt-multi-thread`, `sync`, `time`, `net`, `io-util`, `macros`. The engine owns its runtime (`node::Node`), so the app's API stays blocking. |
+| `bytes` | 1 | MIT | Zero-copy hand-off of chunk frames to QUIC | Added in H1 (already a dependency of quinn). |
 | `mdns-sd` | 0.23.0 | Apache-2.0 OR MIT | mDNS announce and browse | H2. |
 | `atlas-casefold` | 26.1.1-a | MIT OR Apache-2.0 | Fold names for collision detection | **Used in H0** (the only dependency of this crate today). |
 
-Every release date must be re-checked against rule 7's 18-month window by the session that adds the crate (H1 for the first five, H2 for `mdns-sd`); the table records version and licence, which are what H0 could verify offline.
+Release dates are from the crates.io API on 2026-12-15 (H1). `mdns-sd` is still to be checked by H2.
 
 ## Refinements to the plan
 
@@ -35,7 +37,7 @@ Every release date must be re-checked against rule 7's 18-month window by the se
 
 ## Identity and certificates
 
-Each install has one long-lived Ed25519 key and a self-signed certificate (rcgen), created on first use and stored with the app's settings. The **fingerprint** is `BLAKE3(SubjectPublicKeyInfo DER)`, 32 bytes. After pairing, each side stores the other's fingerprint with a name; a connection is accepted only if the peer certificate's fingerprint is a stored one (a custom `rustls` verifier ignores the certificate chain and the host name entirely). Unpaired peers may connect only to pair; all other frames from them are refused. ALPN: `hop/1`.
+Each install has one long-lived Ed25519 key and a self-signed certificate (rcgen), created on first use and stored with the app's settings. The **fingerprint** is `BLAKE3(certificate DER)`, 32 bytes. (H1 changed this from the SPKI hash H0 planned: the certificate is generated once, stored, and has the maximum validity, so hashing it pins the key just as well and needs no X.509 parser of ours, which would be one more hostile-input parser. A future certificate renewal would be a re-pairing.) After pairing, each side stores the other's fingerprint with a name; a connection is accepted only if the peer certificate's fingerprint is a stored one (a custom `rustls` verifier ignores the certificate chain and the host name entirely, but **does verify the handshake signature** with the provider's algorithms: without that, a replayed public certificate would pass). TLS 1.3 only, client certificates required, ALPN `hop/1`. The fingerprint in a Hello must equal the TLS peer's, or the session is refused.. Unpaired peers may connect only to pair; all other frames from them are refused. ALPN: `hop/1`.
 
 ## Wire format
 
@@ -50,10 +52,12 @@ All frames: `type: u8 | length: u32 LE | payload`. The length is checked against
 | 5 | Chunk | file u32, index u64, data (at most 4 MiB), blake3(data) 32 | 4 MiB + 44 |
 | 6 | FileDone | file u32, file hash 32 | 36 |
 | 7 | Cancel | reason u8 | 1 |
+| 8 | Resume | last u8 (0 or 1), count u32 (at most 8,192), then per entry: file u32, kind u8 (0 complete; 1 ranges: n u32 (1 to 4,096), then n times start u64, len u64, len > 0, start + len without overflow) | 1 MiB |
+| 9 | Finished | files u64, bytes u64 | 16 |
 
 `file` in Chunk and FileDone is the number of the file among the file entries, in manifest order (`Manifest::file`). `Manifest::check_chunk` verifies the file exists, the chunk index is `< ceil(size / 4 MiB)` and the data length is exactly the chunk's length (4 MiB, or the remainder for the last one).
 
-**Streams (H1):** stream 0 (bidirectional, opened by the sender) carries Hello, ManifestPage, ManifestEnd, Reply, FileDone and Cancel. Chunks travel on unidirectional streams the sender opens: one stream per small file batch (so a folder of small files is not serialised behind a big file) and up to 4 streams per large file, each taking a range of chunks, so one slow stream never stalls the transfer. QUIC flow control is the backpressure; the receiver's write queue is bounded and stops reading a stream when full.
+**Streams (H1, as built):** stream 0 (bidirectional, opened by the sender) carries Hello each way, the manifest pages and end, the receiver's Reply, its Resume frames, then FileDone from the sender and finally Finished from the receiver. Chunks travel on unidirectional streams the sender opens: **4 workers by default** (`SendOptions::streams`, 1 to 16), each pulling the next (file, chunk) job from **one shared queue** and keeping its own stream open, so the chunks of a big file spread over the streams in order and a folder of small files is not queued behind a big one. A worker reads and hashes the next chunk while the previous one is on the wire; the frame is built in one buffer and handed to QUIC without a copy. The receiver allows 32 concurrent unidirectional streams (a hostile sender cannot multiply 4 MiB buffers) and holds at most 32 chunks in memory over all streams: it does not read a stream while the pool is full, so QUIC's flow control is the backpressure. Stream and connection windows are 16 MiB and 128 MiB.
 
 ## Manifest rules (what `ManifestBuilder` refuses)
 
@@ -75,15 +79,28 @@ Hard errors, each a peer bug or attack:
 
 The receiver's policy comes from the volume it writes to (the engine's capability for the target). **Default action: rename**, shown in the receive sheet and the history, never silent: invalid characters become `_`, trailing dots and spaces are removed, a reserved name gets a leading `_`, and the later of two colliding entries gets ` (2)` before the extension (then ` (3)`). The user can choose **skip** instead. Journals are keyed by manifest position, not path, so a rename does not affect resume.
 
-## Resume journal (built in H1)
+## Transfer engine and resume (built in H1)
 
-Receiving a file writes `<final name>.hop-part` (preallocated to the final size, chunks written at their offsets) and `<final name>.hop-journal`. The journal is hostile input on resume (a crash can tear it, anything can edit it):
+**State folder.** The receiver keeps one folder per transfer in the destination, `.hop-<id>`, where `id` is the first 8 bytes of `BLAKE3(manifest hash, sender fingerprint)` (the manifest hash is over the raw page payloads, so the same offer from the same device is the same transfer, and a different device or a changed tree is not). It holds `journal` and one `<file number>.part` per file in progress (named by number, so a 255-byte name cannot overflow a path). A file of one chunk (4 MiB or less) is written whole to its `.part` and renamed; a larger one is preallocated to its final size and written at chunk offsets in any order. `.hop-<id>.lock` beside it holds an exclusive OS lock for the whole session: a second session on the same transfer (a sender that restarts before the receiver gave up on the dead connection) is answered **Busy** and retries; two sessions never share one journal.
 
-- Records: `kind u8 | len u16 | payload | check 8`, `check` = the first 8 bytes of BLAKE3 of the record before it. The header record holds magic `HOPJ`, version, the manifest hash (`BLAKE3` of all page payloads, in order, plus the sender fingerprint), file number, size and mtime. A chunk record holds the chunk index and its BLAKE3 hash.
-- Reading stops at the first record with a bad check, bad length or a chunk index out of range: **a torn tail is ignored**, not an error.
-- **Claimed chunks are trusted only after re-hashing them from the `.hop-part`** (in parallel; BLAKE3 is far faster than the disk). That makes power loss safe without an `fsync` per chunk: the journal may claim a chunk whose data never reached the disk, and the re-hash catches it. The `.hop-part` is `fsync`ed every 64 MiB and at the end.
-- The finished file is hashed as a whole (the file hash of refinement 1) and renamed into place only if it matches `FileDone`; then the journal is deleted.
-- A resumed transfer sends the same manifest; the receiver matches its manifest hash to the journals it has, tells the sender which chunks it already holds (a `Resume` frame, added in H1 in the reserved range), and the sender skips them. **H1's fuzz target is the journal parser** (`journal` module); its seeds are valid journals with torn and flipped tails.
+**The journal** is one append-only file of records `kind u8 | len u16 | payload | check 8` (`check` = first 8 bytes of BLAKE3 of the record before it): Header (magic `HOPJ`, version, transfer id), Chunk (file, index, the receiver's own hash), Complete (file, verified file hash), Name (entry, path: where an entry was stored when not under its manifest name), Reset (forget a file). It is hostile input: reading stops quietly at the first record with a bad check, an unknown kind or any file number, chunk index or entry outside the manifest; a torn tail is normal. Input over 64 MiB is treated as torn at that point (a resume then knows less and resends more). The parser has its own fuzz target.
+
+**What is trusted on resume.** Nothing the journal says is believed without a check:
+- A claimed chunk is **re-hashed from the `.part`** (the part must also have the exact final length) and kept only if it matches: a power cut can leave a claimed chunk unwritten, so chunk records need no `fsync` each. Chunk records are written out at once (a few bytes per 4 MiB), other records within 100 ms; the part and the journal are `fsync`ed every 64 MiB and at the end.
+- A file claimed complete must exist at its final path with the right size and modification time; **a file of one chunk is always re-hashed** (it was not synced before its record, as 50,000 syncs would cost more than the transfer), a larger one was synced first. `ReceiveOptions::verify_finished` re-hashes every finished file.
+- Anything that fails is dropped from the claims and sent again.
+
+**Receiving.** The receiver hashes every chunk itself (the frame's hash is only the sender's claim) before writing it; its own hashes feed the journal and the file hash. A file is finished when all its chunks are in **and** the sender's `FileDone` has arrived (in either order): the file hash (BLAKE3 over its chunk hashes in order, context `"atlas-hop 2026-12 file hash v1"`) must match, the part is `fsync`ed (more than one chunk), given its modification time, and renamed into place; a mismatch deletes the part, writes Reset and fails the transfer (`BadFile`). Names that cannot be stored are renamed by `names::plan_names` (rules in "Names"), and a **top-level name that already exists in the destination is never written into or over**: the new copy is `name (2)`. Chosen names are in the journal, so a resume reuses them.
+
+**Resume handshake.** After Accept the receiver sends Resume frames (complete files, then chunk ranges per partial file, as much as fits; reporting less than it has is safe and only costs a resend). The sender checks every entry against its manifest (file in range, ranges inside the chunk count, a cap of 4 M ranges in total), skips what is held, and **re-reads and re-hashes the held chunks of a partly-held file locally** (no network) because the file hash needs every chunk hash. The sender's walk is sorted and its paging deterministic, so a restarted app produces the identical manifest and the journal matches.
+
+**Cancel and interruption.** The connection's application close code says which: **1 is the user cancelling** (either side): the receiver deletes the state folder (partial files and journal; finished files stay). Any other end, a dropped link, a crash, a sleeping laptop, is an **interruption**: everything is kept and the next session resumes. A quiet connection is dropped after 15 s (keep-alive every 4 s).
+
+**Panics and detached work.** Every blocking write or finish runs under a permit of one 32-permit pool; a failure or panic reaches the session through a channel, and the session ends only after it has held all 32 permits (no write of it is still running). A stream that ends without the protocol's say-so is explained by the connection's close reason before it is reported.
+
+**Not in H1:** sparse-aware transfer (a 20 GB file of zeros sends 20 GB), symbolic links (skipped and listed in `SendPlan::skipped`), preserving permissions or extended attributes, internet reach, more than one transfer per connection.
+
+**API.** `node::Node` (blocking, owns a runtime and an endpoint: `send(addr, roots)` and `accept(ReceiveOptions)` return a `Transfer` with `progress()`, `cancel()`, `is_finished()` and `wait()`; never call `wait` on the UI thread). The async core is `send::send`, `recv::receive` over any `quinn::Connection`, `net::endpoint` and `tls`.
 
 ## Discovery (H2)
 
@@ -93,8 +110,7 @@ mDNS service `_hop._udp.local.`, instance name 8 random hex characters (the devi
 
 Every length, count and index from the network is checked before use; arithmetic on them is checked; parsers return `Error` and never panic (clippy's `indexing_slicing`, `arithmetic_side_effects`, `unwrap_used`, `expect_used` and `panic` are denied for the library); there is no `unsafe`. A frame is never allocated from its claimed length before the cap check.
 
-## Open for H1 and later
+## Open for H2 and later
 
-- The journal parser needs its own fuzz target (H1).
 - Pairing frames and the commit-reveal construction (H2, advisor review).
 - Internet reach (a later phase on the same protocol): a rendezvous and relay are out of scope for Y5.

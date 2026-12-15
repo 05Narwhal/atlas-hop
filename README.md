@@ -4,9 +4,11 @@
 
 Hop moves files and folders of any size over the local network: QUIC transport, pinned device certificates, chunk hashes, and a journal so any interruption resumes from the last verified chunk. The design is in [`DESIGN.md`](DESIGN.md).
 
-**Status: 26.2.0-a is the first step.** It contains the parts that read bytes from the network and so must survive hostile input; the transfer engine, discovery and pairing follow in later releases.
+**Status: 26.2.0-a is pre-release.** The wire parsers and the transfer engine are here: send and receive over QUIC with pinned mutual TLS, per-chunk hashing, and resume from a journal after any interruption. Discovery (mDNS), pairing and the trusted-device list follow (a later release); until then the policy that admits a peer is yours (`tls::PeerPolicy`).
 
 ## What is here
+
+- **Engine** (`node`, `send`, `recv`, `net`, `tls`, `plan`): `Node::send(addr, roots)` and `Node::accept(options)` run a transfer on a runtime the crate owns and return a `Transfer` (progress, cancel, wait). The async core is `send::send` and `recv::receive` over a `quinn::Connection`. Folders of any size and any number of files; 4 MiB chunks over several QUIC streams; each chunk BLAKE3-hashed by the receiver; files renamed into place only after their whole-file hash matches. **Interruptions resume**: a dropped link, a crash or a restart of either app continues from the last verified chunk (`journal`); a cancel by either user deletes the partial files. An existing name in the destination is never overwritten, and names the destination cannot hold are renamed (`names`).
 
 - **Wire frames** (`frame`): `type | length | payload`, with a length cap per type checked before any allocation. Hello, manifest pages, reply, chunk, file-done and cancel frames, with encoders and parsers.
 - **Manifest** (`manifest`): the list of files a sender offers, sent in pages so 50,000 files do not need one giant frame. The builder refuses duplicate paths, a file that is the parent of another entry, overflowing sizes and wrong totals.
@@ -27,7 +29,9 @@ assert!(manifest.check_target(TargetPolicy::WINDOWS).is_empty());
 
 - **No `unsafe`.** The crate is `#![forbid(unsafe_code)]`.
 - **Network bytes are hostile.** Every length, count and index is validated before use. Errors are returned, never a panic, an unchecked index or an unbounded loop. Clippy's `indexing_slicing`, `arithmetic_side_effects`, `unwrap_used`, `expect_used` and `panic` lints are denied for the library.
-- **Fuzzed.** A `cargo-fuzz` target in `fuzz/` feeds frame streams to the parsers and the manifest builder.
+- **Fuzzed.** `cargo-fuzz` targets in `fuzz/` feed frame streams to the parsers and the manifest builder (`frames`) and arbitrary bytes to the resume journal parser (`journal`).
+- **Pinned, mutual TLS 1.3** (Ed25519 certificates, ALPN `hop/1`); the handshake signature is verified, the peer's certificate fingerprint is checked by your `PeerPolicy`.
+- **Not yet:** discovery and pairing, sparse-aware transfer, symbolic links, permissions and extended attributes, internet reach.
 
 ## Install
 

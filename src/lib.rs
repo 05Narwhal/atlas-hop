@@ -3,10 +3,11 @@
 
 //! Hop: encrypted, resumable peer-to-peer file transfer.
 //!
-//! This release holds the parts that read bytes from the network and so must
-//! survive hostile input: the wire [`frame`]s, the transfer [`manifest`] and
-//! the [`path`] rules that decide whether a name may be written to a disk. The
-//! transfer engine, discovery and pairing build on them (see `DESIGN.md`).
+//! The parts that read bytes from the network and so must survive hostile
+//! input: the wire [`frame`]s, the transfer [`manifest`], the [`path`] rules and
+//! the resume [`journal`]. On them stand the engine ([`send`], [`recv`],
+//! [`net`], [`tls`], and the blocking [`node::Node`]). Discovery and pairing
+//! are not here yet (see `DESIGN.md`).
 //!
 //! ```
 //! use atlas_hop::manifest::{Entry, ManifestBuilder};

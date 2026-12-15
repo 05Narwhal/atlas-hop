@@ -75,7 +75,6 @@ fn same_tree(a: &Path, b: &Path) {
     let mut other: Vec<_> = std::fs::read_dir(b)
         .unwrap()
         .map(|e| e.unwrap().file_name())
-        .filter(|n| !n.to_string_lossy().starts_with(".hop-"))
         .collect();
     other.sort();
     assert_eq!(names, other, "{} vs {}", a.display(), b.display());
@@ -134,19 +133,36 @@ async fn run(
 ) {
     let opts_r = ReceiveOptions::new(dest, "receiver", p.r_id.fingerprint());
     let recv_ep = p.receiver.clone();
+    let rprog = Progress::new();
+    let sprog = Progress::new();
+    if std::env::var_os("ATLAS_HOP_TRACE").is_some() {
+        let (r, sp) = (rprog.clone(), sprog.clone());
+        tokio::spawn(async move {
+            let o = std::sync::atomic::Ordering::Relaxed;
+            loop {
+                eprintln!(
+                    "recv files {} bytes {} | send bytes {}",
+                    r.done_files.load(o),
+                    r.done_bytes.load(o),
+                    sp.done_bytes.load(o)
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        });
+    }
     let incoming = tokio::spawn(async move {
         let conn = recv_ep.accept().await.unwrap().await.unwrap();
-        receive(&conn, &opts_r, Progress::new(), CancelToken::new()).await
+        receive(&conn, &opts_r, rprog, CancelToken::new()).await
     });
     let conn = connect(&p.sender, p.recv_addr).await.unwrap();
-    let s = send(
-        &conn,
-        plan,
-        &SendOptions::new("sender", p.s_id.fingerprint()),
-        Progress::new(),
-        CancelToken::new(),
-    )
-    .await;
+    let mut so = SendOptions::new("sender", p.s_id.fingerprint());
+    if let Some(n) = std::env::var("ATLAS_HOP_STREAMS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        so.streams = n;
+    }
+    let s = send(&conn, plan, &so, sprog, CancelToken::new()).await;
     let r = incoming.await.unwrap();
     (s, r)
 }
@@ -485,8 +501,17 @@ async fn a_cancel_by_the_receiving_user_deletes_the_partial_files() {
     let s = Scratch::new("cancel");
     let src = s.dir("src");
     let dest = s.dir("dest");
-    std::fs::write(src.join("big.bin"), fill(64 * 1024 * 1024, 12)).unwrap();
-    let plan = Arc::new(SendPlan::new(&[src.join("big.bin")]).unwrap());
+    let root = src.join("pack");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("zbig.bin"), fill(64 * 1024 * 1024, 12)).unwrap();
+    for i in 0..400 {
+        std::fs::write(
+            root.join(format!("a{i:03}.txt")),
+            fill(500 + i * 11, i as u64),
+        )
+        .unwrap();
+    }
+    let plan = Arc::new(SendPlan::new(&[root.clone()]).unwrap());
     let p = pair(NetConfig::default());
     let cancel = CancelToken::new();
     let r_progress = Progress::new();
@@ -523,11 +548,38 @@ async fn a_cancel_by_the_receiving_user_deletes_the_partial_files() {
     let sent = sending.await.unwrap();
     assert!(matches!(sent, Err(HopError::PeerCancelled)), "{sent:?}");
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(
-        std::fs::read_dir(&dest).unwrap().count(),
-        0,
-        "partial files must be gone"
+    // Finished small files stay and are right; nothing half-done and no Hop
+    // name is left anywhere.
+    fn walk(dir: &Path, root: &Path, dest: &Path, kept: &mut usize) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let e = e.unwrap();
+            let name = e.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".hop-"),
+                "left behind: {}",
+                e.path().display()
+            );
+            if e.path().is_dir() {
+                walk(&e.path(), root, dest, kept);
+            } else {
+                let rel = e.path().strip_prefix(dest).unwrap().to_owned();
+                let orig = root.parent().unwrap().join(rel);
+                assert!(
+                    std::fs::read(e.path()).unwrap() == std::fs::read(&orig).unwrap(),
+                    "{} is partial",
+                    e.path().display()
+                );
+                *kept += 1;
+            }
+        }
+    }
+    let mut kept = 0;
+    walk(&dest, &root, &dest, &mut kept);
+    assert!(
+        !dest.join("pack/zbig.bin").exists(),
+        "the big partial file must be gone"
     );
+    eprintln!("cancel kept {kept} finished small files");
 }
 
 fn gb_from_env(name: &str, default: u64) -> u64 {
@@ -543,27 +595,30 @@ fn gb_from_env(name: &str, default: u64) -> u64 {
 #[ignore = "a measurement; writes tens of thousands of files"]
 async fn fifty_thousand_small_files() {
     let s = Scratch::new("small");
-    let src = s.dir("src");
-    let root = src.join("tree");
     let n = gb_from_env("ATLAS_HOP_SMALL_FILES", 50_000);
-    let t0 = std::time::Instant::now();
-    for d in 0..(n / 500).max(1) {
-        let dir = root.join(format!("d{d:03}"));
-        std::fs::create_dir_all(&dir).unwrap();
-        for i in 0..500 {
-            let len = 200 + ((d * 500 + i) * 7919) % 6000;
-            std::fs::write(
-                dir.join(format!("f{i:04}.dat")),
-                fill(len as usize, d * 500 + i),
-            )
-            .unwrap();
+    // A tree kept between runs (ATLAS_HOP_SRC_TREE) lets robocopy be timed on
+    // the identical files.
+    let (root, keep) = match std::env::var_os("ATLAS_HOP_SRC_TREE") {
+        Some(k) => (PathBuf::from(k), true),
+        None => (s.dir("src").join("tree"), false),
+    };
+    if !root.exists() {
+        let t0 = std::time::Instant::now();
+        for d in 0..(n / 500).max(1) {
+            let dir = root.join(format!("d{d:03}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for i in 0..500 {
+                let len = 200 + ((d * 500 + i) * 7919) % 6000;
+                std::fs::write(
+                    dir.join(format!("f{i:04}.dat")),
+                    fill(len as usize, d * 500 + i),
+                )
+                .unwrap();
+            }
         }
+        eprintln!("created {n} files in {:?}", t0.elapsed());
     }
-    eprintln!("created {n} files in {:?}", t0.elapsed());
-    if let Some(keep) = std::env::var_os("ATLAS_HOP_KEEP_TREE") {
-        let _ = std::fs::remove_dir_all(&keep);
-        copy_tree(&root, &PathBuf::from(&keep));
-    }
+    let _ = keep;
     let dest = s.dir("dest");
     let p = pair(NetConfig::default());
     let t = std::time::Instant::now();
@@ -582,19 +637,6 @@ async fn fifty_thousand_small_files() {
         got.bytes as f64 / 1e6 / took.as_secs_f64()
     );
     same_tree(&root, &dest.join("tree"));
-}
-
-fn copy_tree(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for e in std::fs::read_dir(from).unwrap() {
-        let e = e.unwrap();
-        let t = to.join(e.file_name());
-        if e.path().is_dir() {
-            copy_tree(&e.path(), &t);
-        } else {
-            std::fs::copy(e.path(), t).unwrap();
-        }
-    }
 }
 
 /// One big file (default 20 GB, `ATLAS_HOP_BIG_GB`), created without writing
@@ -814,4 +856,119 @@ async fn pinning_refuses_unlisted_peers_both_ways() {
         "the server must not accept an unlisted client"
     );
     let _ = used;
+}
+
+/// How fast the disk itself creates small files, with and without the extra
+/// steps the receiver takes. A yardstick for the 50,000-file measurement.
+#[test]
+#[ignore = "a measurement"]
+fn small_file_floor() {
+    let s = Scratch::new("floor");
+    let d = s.dir("d");
+    let st = s.dir("state");
+    let data = fill(3000, 1);
+    let n = 3000;
+    let t = std::time::Instant::now();
+    for i in 0..n {
+        std::fs::write(d.join(format!("a{i}")), &data).unwrap();
+    }
+    eprintln!("plain write: {:?} per file", t.elapsed() / n);
+    let t = std::time::Instant::now();
+    for i in 0..n {
+        let p = st.join(format!("{i}.part"));
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&p)
+            .unwrap();
+        f.metadata().unwrap();
+        f.set_len(3000).unwrap();
+        atlas_hop::fsx::write_all_at(&f, &data, 0).unwrap();
+        f.set_modified(std::time::SystemTime::now()).unwrap();
+        drop(f);
+        std::fs::rename(&p, d.join(format!("b{i}"))).unwrap();
+    }
+    eprintln!("receiver sequence: {:?} per file", t.elapsed() / n);
+    let t = std::time::Instant::now();
+    for i in 0..n {
+        let p = st.join(format!("c{i}.part"));
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&p)
+            .unwrap();
+        atlas_hop::fsx::write_all_at(&f, &data, 0).unwrap();
+        drop(f);
+        std::fs::rename(&p, d.join(format!("c{i}"))).unwrap();
+    }
+    eprintln!("create+write+rename: {:?} per file", t.elapsed() / n);
+    // Many parts at once, then all renamed (what the receiver does when the
+    // data runs ahead of the file-done frames).
+    let st2 = s.dir("state2");
+    let d2 = s.dir("d2");
+    for i in 0..n {
+        let f = std::fs::File::create(st2.join(format!("{i}.part"))).unwrap();
+        atlas_hop::fsx::write_all_at(&f, &data, 0).unwrap();
+    }
+    let t = std::time::Instant::now();
+    for i in 0..n {
+        std::fs::rename(st2.join(format!("{i}.part")), d2.join(format!("{i}"))).unwrap();
+    }
+    eprintln!(
+        "rename out of a folder holding {n}: {:?} per file",
+        t.elapsed() / n
+    );
+    // Same, but the part sits next to its final place.
+    let t = std::time::Instant::now();
+    for i in 0..n {
+        let p = d2.join(format!("x{i}.part"));
+        std::fs::write(&p, &data).unwrap();
+        std::fs::rename(&p, d2.join(format!("x{i}"))).unwrap();
+    }
+    eprintln!(
+        "write + rename in the final folder: {:?} per file",
+        t.elapsed() / n
+    );
+    // The same, from 16 threads at once.
+    for (label, rename) in [
+        ("direct write", false),
+        ("write + rename", true),
+        ("part in a shared state folder + rename", true),
+    ] {
+        let base = s.dir(&format!(
+            "par-{}",
+            label.replace(' ', "-").replace('+', "p")
+        ));
+        let shared_state = s.dir(&format!("shared-{}", label.len()));
+        let t = std::time::Instant::now();
+        std::thread::scope(|sc| {
+            for th in 0..16usize {
+                let (base, data, shared_state) = (&base, &data, &shared_state);
+                sc.spawn(move || {
+                    let dir = base.join(format!("t{th}"));
+                    std::fs::create_dir_all(&dir).unwrap();
+                    for i in 0..(n as usize / 16) {
+                        if rename {
+                            let p = if label.starts_with("part in") {
+                                shared_state.join(format!("{th}-{i}.part"))
+                            } else {
+                                dir.join(format!("f{i}.part"))
+                            };
+                            std::fs::write(&p, data).unwrap();
+                            std::fs::rename(&p, dir.join(format!("f{i}"))).unwrap();
+                        } else {
+                            std::fs::write(dir.join(format!("f{i}")), data).unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        eprintln!(
+            "16 threads, {label}: {:?} per file overall",
+            t.elapsed() / n
+        );
+    }
 }
