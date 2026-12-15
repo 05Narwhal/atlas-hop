@@ -54,7 +54,7 @@ impl SendOptions {
         Self {
             name: name.to_owned(),
             fingerprint,
-            streams: 4,
+            streams: 8,
         }
     }
 }
