@@ -512,15 +512,15 @@ fn recheck_part(
         let Some(slot) = usize::try_from(index).ok() else {
             continue;
         };
-        if let Some(h) = st.have.get_mut(slot) {
-            if !*h {
-                *h = true;
-                st.received = st.received.saturating_add(1);
-                if let Some(x) = st.hashes.get_mut(slot) {
-                    *x = hash;
-                }
-                shared.progress.add_bytes(len as u64);
+        if let Some(h) = st.have.get_mut(slot)
+            && !*h
+        {
+            *h = true;
+            st.received = st.received.saturating_add(1);
+            if let Some(x) = st.hashes.get_mut(slot) {
+                *x = hash;
             }
+            shared.progress.add_bytes(len as u64);
         }
     }
     st.part = Some(f);
@@ -821,10 +821,10 @@ async fn receive_inner(
         });
         // Folders first, so empty ones exist.
         for (i, e) in shared.manifest.entries().iter().enumerate() {
-            if e.kind == EntryKind::Dir {
-                if let Some(n) = shared.names.get(i) {
-                    std::fs::create_dir_all(join_rel(&shared.dest, n))?;
-                }
+            if e.kind == EntryKind::Dir
+                && let Some(n) = shared.names.get(i)
+            {
+                std::fs::create_dir_all(join_rel(&shared.dest, n))?;
             }
         }
         if resumed && let Some(j) = recovered.journal.as_ref() {
@@ -897,10 +897,10 @@ async fn receive_inner(
                     break;
                 }
             }
-            if let Some(r) = run {
-                if ranges.len() < MAX_RESUME_RANGES {
-                    ranges.push(r);
-                }
+            if let Some(r) = run
+                && ranges.len() < MAX_RESUME_RANGES
+            {
+                ranges.push(r);
             }
             for &(s, l) in &ranges {
                 for c in s..s.saturating_add(l) {

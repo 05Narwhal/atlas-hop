@@ -237,13 +237,12 @@ fn read_job(shared: &Shared, cache: &FileCache) -> Result<Option<ChunkRead>, Hop
     let payload =
         u32::try_from(total.saturating_sub(HEADER_LEN)).map_err(|_| Error::Invalid("length"))?;
     let (head, rest) = frame.split_at_mut(CHUNK_PREFIX);
-    head.get_mut(0).map(|b| *b = CHUNK_KIND);
-    head.get_mut(1..5)
-        .map(|b| b.copy_from_slice(&payload.to_le_bytes()));
-    head.get_mut(5..9)
-        .map(|b| b.copy_from_slice(&job.file.to_le_bytes()));
-    head.get_mut(9..17)
-        .map(|b| b.copy_from_slice(&job.index.to_le_bytes()));
+    let mut prefix = Vec::with_capacity(CHUNK_PREFIX);
+    prefix.push(CHUNK_KIND);
+    prefix.extend_from_slice(&payload.to_le_bytes());
+    prefix.extend_from_slice(&job.file.to_le_bytes());
+    prefix.extend_from_slice(&job.index.to_le_bytes());
+    head.copy_from_slice(&prefix);
     let (data, tail) = rest.split_at_mut(len);
     let offset = chunk_offset(job.index).ok_or(Error::NoSuchChunk)?;
     read_exact_at(&file, data, offset).map_err(|e| {
@@ -297,15 +296,15 @@ async fn worker(shared: Arc<Shared>, conn: quinn::Connection) -> Result<Done, Ho
             if stream.is_none() {
                 stream = Some(conn.open_uni().await?);
             }
-            if let Some(s) = stream.as_mut() {
-                if let Err(e) = s.write_chunk(Bytes::from(frame)).await {
-                    return Err(match e {
-                        // The receiver stopped reading: it may be going away
-                        // altogether (a cancel); the connection says which.
-                        quinn::WriteError::Stopped(_) => stream_ended(&conn).await,
-                        other => other.into(),
-                    });
-                }
+            if let Some(s) = stream.as_mut()
+                && let Err(e) = s.write_chunk(Bytes::from(frame)).await
+            {
+                return Err(match e {
+                    // The receiver stopped reading: it may be going away
+                    // altogether (a cancel); the connection says which.
+                    quinn::WriteError::Stopped(_) => stream_ended(&conn).await,
+                    other => other.into(),
+                });
             }
         }
         shared.progress.add_bytes(if job.send { len } else { 0 });
@@ -340,15 +339,13 @@ async fn control_reader(
     mut reader: FrameReader,
     conn: quinn::Connection,
 ) -> Result<Done, HopError> {
-    loop {
-        let Some(h) = reader.next().await? else {
-            return Err(stream_ended(&conn).await);
-        };
-        match Frame::decode_payload(h.kind, &reader.buf)? {
-            Frame::Finished { files, bytes } => return Ok(Done::Finished { files, bytes }),
-            Frame::Cancel(_) => return Err(HopError::PeerCancelled),
-            _ => return Err(Error::Invalid("unexpected frame").into()),
-        }
+    let Some(h) = reader.next().await? else {
+        return Err(stream_ended(&conn).await);
+    };
+    match Frame::decode_payload(h.kind, &reader.buf)? {
+        Frame::Finished { files, bytes } => Ok(Done::Finished { files, bytes }),
+        Frame::Cancel(_) => Err(HopError::PeerCancelled),
+        _ => Err(Error::Invalid("unexpected frame").into()),
     }
 }
 

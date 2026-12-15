@@ -10,7 +10,10 @@
     clippy::expect_used,
     clippy::panic,
     clippy::indexing_slicing,
-    clippy::arithmetic_side_effects
+    clippy::arithmetic_side_effects,
+    clippy::print_stderr,
+    clippy::cloned_ref_to_slice_refs,
+    clippy::cast_possible_truncation
 )]
 
 use std::net::SocketAddr;

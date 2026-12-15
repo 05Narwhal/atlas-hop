@@ -115,10 +115,10 @@ pub fn plan_names(manifest: &Manifest, policy: TargetPolicy, dest: &Path) -> Vec
         let mut n = 1u32;
         loop {
             let mut candidate = parts.clone();
-            if n > 1 || colliding.contains(&i) {
-                if let Some(last) = candidate.last_mut() {
-                    *last = numbered(last, n.max(2));
-                }
+            if (n > 1 || colliding.contains(&i))
+                && let Some(last) = candidate.last_mut()
+            {
+                *last = numbered(last, n.max(2));
             }
             let joined = candidate.join("/");
             let k = key(&joined);
