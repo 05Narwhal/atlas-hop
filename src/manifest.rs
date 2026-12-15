@@ -348,6 +348,11 @@ impl Manifest {
         self.file_index.len()
     }
 
+    /// Position in [`Manifest::entries`] of file number `n`.
+    pub(crate) fn file_entry_index(&self, n: usize) -> Option<usize> {
+        self.file_index.get(n).copied()
+    }
+
     /// The file with the number used on the wire.
     #[must_use]
     pub fn file(&self, number: u32) -> Option<&Entry> {

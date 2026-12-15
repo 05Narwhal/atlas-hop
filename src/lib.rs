@@ -40,10 +40,18 @@
 )]
 
 pub mod error;
+pub mod fsx;
 pub mod frame;
 pub mod journal;
 pub mod manifest;
+pub mod names;
+pub mod net;
 pub mod path;
+pub mod plan;
+pub mod recv;
+pub mod send;
+pub mod session;
+pub mod tls;
 
 pub use error::Error;
 
@@ -72,6 +80,17 @@ pub fn chunk_len(size: u64, index: u64) -> Option<u32> {
     let start = index.checked_mul(chunk)?;
     let left = size.checked_sub(start)?;
     u32::try_from(left.min(chunk)).ok()
+}
+
+/// The file hash that ends a file: BLAKE3 over the chunk hashes in chunk
+/// order, under a fixed context (a zero-chunk file hashes nothing).
+#[must_use]
+pub fn file_hash<'a>(chunk_hashes: impl IntoIterator<Item = &'a [u8; 32]>) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("atlas-hop 2026-12 file hash v1");
+    for c in chunk_hashes {
+        h.update(c);
+    }
+    *h.finalize().as_bytes()
 }
 
 #[cfg(test)]

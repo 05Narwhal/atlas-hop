@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (C) 2026 Julian A. Loy.
+
+//! Identity and pinned mutual TLS.
+//!
+//! Each install has one long-lived self-signed Ed25519 certificate. Its
+//! **fingerprint** is the BLAKE3 hash of the certificate's DER bytes: the
+//! certificate is created once and stored, so hashing the whole certificate
+//! pins the key and needs no X.509 parsing of our own. Both sides present a
+//! certificate and both check the peer's fingerprint with a [`PeerPolicy`]
+//! instead of a chain or a host name. The handshake signature is still
+//! verified with the provider's algorithms: without that, anyone could replay
+//! a victim's public certificate and pinning would mean nothing.
+
+use std::sync::Arc;
+
+use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms, ring};
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::server::danger::{ClientCertVerifier, ClientCertVerified};
+use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
+
+use crate::frame::HASH_LEN;
+
+/// The ALPN protocol both sides must offer.
+pub const ALPN: &[u8] = b"hop/1";
+
+/// A certificate fingerprint: BLAKE3 of the certificate DER.
+pub type Fingerprint = [u8; HASH_LEN];
+
+/// Why an identity or a TLS configuration could not be made.
+#[derive(Debug)]
+pub struct TlsError(pub String);
+
+impl std::fmt::Display for TlsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "tls: {}", self.0)
+    }
+}
+
+impl std::error::Error for TlsError {}
+
+fn err<E: std::fmt::Display>(e: E) -> TlsError {
+    TlsError(e.to_string())
+}
+
+/// The fingerprint of a certificate.
+#[must_use]
+pub fn fingerprint_of(cert_der: &[u8]) -> Fingerprint {
+    *blake3::hash(cert_der).as_bytes()
+}
+
+/// This install's certificate and private key.
+#[derive(Clone)]
+pub struct Identity {
+    cert: Vec<u8>,
+    key: Vec<u8>,
+}
+
+impl std::fmt::Debug for Identity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Identity")
+            .field("fingerprint", &hex(&self.fingerprint()))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Identity {
+    /// Makes a new identity (a fresh Ed25519 key and a self-signed certificate).
+    ///
+    /// # Errors
+    /// [`TlsError`] if the key or certificate cannot be generated.
+    pub fn generate() -> Result<Self, TlsError> {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).map_err(err)?;
+        let params = rcgen::CertificateParams::new(vec!["hop.local".to_owned()]).map_err(err)?;
+        let cert = params.self_signed(&key).map_err(err)?;
+        Ok(Self {
+            cert: cert.der().to_vec(),
+            key: key.serialize_der(),
+        })
+    }
+
+    /// Rebuilds an identity from the bytes [`Identity::cert_der`] and
+    /// [`Identity::key_der`] gave earlier.
+    #[must_use]
+    pub fn from_der(cert: Vec<u8>, key: Vec<u8>) -> Self {
+        Self { cert, key }
+    }
+
+    /// The certificate, DER. Safe to show or send.
+    #[must_use]
+    pub fn cert_der(&self) -> &[u8] {
+        &self.cert
+    }
+
+    /// The private key, PKCS#8 DER. Store it with the app's settings and
+    /// never send it.
+    #[must_use]
+    pub fn key_der(&self) -> &[u8] {
+        &self.key
+    }
+
+    /// This identity's fingerprint.
+    #[must_use]
+    pub fn fingerprint(&self) -> Fingerprint {
+        fingerprint_of(&self.cert)
+    }
+}
+
+/// Decides which peers may complete a handshake, by fingerprint.
+pub trait PeerPolicy: Send + Sync + 'static {
+    /// True to continue the handshake with this peer. A peer that is not yet
+    /// trusted is still let through when pairing is allowed; the session layer
+    /// then lets it do nothing but pair.
+    fn allow(&self, fingerprint: &Fingerprint) -> bool;
+}
+
+/// Lets every peer through (tests, and the pairing step).
+#[derive(Debug, Clone, Copy)]
+pub struct AllowAll;
+
+impl PeerPolicy for AllowAll {
+    fn allow(&self, _: &Fingerprint) -> bool {
+        true
+    }
+}
+
+/// Lets through exactly the listed fingerprints.
+#[derive(Debug, Clone)]
+pub struct AllowList(pub Vec<Fingerprint>);
+
+impl PeerPolicy for AllowList {
+    fn allow(&self, fingerprint: &Fingerprint) -> bool {
+        self.0.contains(fingerprint)
+    }
+}
+
+// rustls 0.23.48 deprecates the ring provider (no post-quantum key exchange).
+// It stays for now: ring is already in the app's build, aws-lc-rs would add a C
+// build. The move is a decision recorded in DESIGN.md and the progress note.
+#[allow(deprecated)]
+fn provider() -> Arc<CryptoProvider> {
+    Arc::new(ring::default_provider())
+}
+
+/// Verifies the peer's certificate by pinning, and its handshake signature
+/// for real.
+#[derive(Debug)]
+struct Pinned {
+    policy: Arc<dyn PeerPolicy>,
+    algs: WebPkiSupportedAlgorithms,
+}
+
+impl std::fmt::Debug for dyn PeerPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PeerPolicy")
+    }
+}
+
+impl Pinned {
+    fn new(policy: Arc<dyn PeerPolicy>) -> Arc<Self> {
+        Arc::new(Self {
+            policy,
+            algs: provider().signature_verification_algorithms,
+        })
+    }
+
+    fn check(&self, end_entity: &CertificateDer<'_>) -> Result<(), rustls::Error> {
+        if self.policy.allow(&fingerprint_of(end_entity.as_ref())) {
+            Ok(())
+        } else {
+            Err(rustls::Error::General("peer is not trusted".into()))
+        }
+    }
+}
+
+impl ServerCertVerifier for Pinned {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        self.check(end_entity)?;
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("TLS 1.2 is not allowed".into()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
+impl ClientCertVerifier for Pinned {
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        true
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        self.check(end_entity)?;
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("TLS 1.2 is not allowed".into()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
+fn chain_and_key(id: &Identity) -> (Vec<CertificateDer<'static>>, PrivatePkcs8KeyDer<'static>) {
+    (
+        vec![CertificateDer::from(id.cert.clone())],
+        PrivatePkcs8KeyDer::from(id.key.clone()),
+    )
+}
+
+/// The TLS side of a listening endpoint: our identity, and the policy that
+/// admits peers.
+///
+/// # Errors
+/// [`TlsError`] if the key does not match or the provider lacks QUIC support.
+pub fn server_config(
+    id: &Identity,
+    policy: Arc<dyn PeerPolicy>,
+) -> Result<QuicServerConfig, TlsError> {
+    let (chain, key) = chain_and_key(id);
+    let mut cfg = rustls::ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(err)?
+        .with_client_cert_verifier(Pinned::new(policy))
+        .with_single_cert(chain, key.into())
+        .map_err(err)?;
+    cfg.alpn_protocols = vec![ALPN.to_vec()];
+    QuicServerConfig::try_from(cfg).map_err(err)
+}
+
+/// The TLS side of an outgoing connection.
+///
+/// # Errors
+/// [`TlsError`] as for [`server_config`].
+pub fn client_config(
+    id: &Identity,
+    policy: Arc<dyn PeerPolicy>,
+) -> Result<QuicClientConfig, TlsError> {
+    let (chain, key) = chain_and_key(id);
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(err)?
+        .dangerous()
+        .with_custom_certificate_verifier(Pinned::new(policy))
+        .with_client_auth_cert(chain, key.into())
+        .map_err(err)?;
+    cfg.alpn_protocols = vec![ALPN.to_vec()];
+    QuicClientConfig::try_from(cfg).map_err(err)
+}
+
+/// The fingerprint of the certificate the peer of `conn` presented.
+#[must_use]
+pub fn peer_fingerprint(conn: &quinn::Connection) -> Option<Fingerprint> {
+    let any = conn.peer_identity()?;
+    let certs = any.downcast::<Vec<CertificateDer<'static>>>().ok()?;
+    certs.first().map(|c| fingerprint_of(c.as_ref()))
+}
+
+/// Lower-case hex of a fingerprint (for logs and the pairing screen).
+#[must_use]
+pub fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_round_trips_and_has_a_stable_fingerprint() {
+        let a = Identity::generate().unwrap();
+        let b = Identity::from_der(a.cert_der().to_vec(), a.key_der().to_vec());
+        assert_eq!(a.fingerprint(), b.fingerprint());
+        assert_ne!(a.fingerprint(), Identity::generate().unwrap().fingerprint());
+    }
+
+    #[test]
+    fn configs_build() {
+        let id = Identity::generate().unwrap();
+        server_config(&id, Arc::new(AllowAll)).unwrap();
+        client_config(&id, Arc::new(AllowAll)).unwrap();
+    }
+}
