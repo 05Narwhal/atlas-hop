@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (C) 2026 Julian A. Loy.
+
+//! Hop: encrypted, resumable peer-to-peer file transfer.
+//!
+//! This release holds the parts that read bytes from the network and so must
+//! survive hostile input: the wire [`frame`]s, the transfer [`manifest`] and
+//! the [`path`] rules that decide whether a name may be written to a disk. The
+//! transfer engine, discovery and pairing build on them (see `DESIGN.md`).
+//!
+//! ```
+//! use atlas_hop::manifest::{Entry, ManifestBuilder};
+//!
+//! # fn main() -> Result<(), atlas_hop::Error> {
+//! let mut builder = ManifestBuilder::new();
+//! builder.add_page(vec![Entry::file("photos/a.jpg", 5_000_000, 1_700_000_000_000)])?;
+//! let manifest = builder.finish(1, 1, 5_000_000)?;
+//! assert_eq!(manifest.total_bytes(), 5_000_000);
+//! # Ok(())
+//! # }
+//! ```
+
+#![forbid(unsafe_code)]
+#![deny(
+    clippy::arithmetic_side_effects,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::arithmetic_side_effects,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unwrap_used
+    )
+)]
+
+pub mod error;
+pub mod frame;
+pub mod manifest;
+pub mod path;
+
+pub use error::Error;
+
+/// Wire protocol version carried in the hello frame.
+pub const PROTOCOL_VERSION: u16 = 1;
+
+/// Bytes in one chunk: the unit that is hashed, journaled and resumed.
+pub const CHUNK_SIZE: u32 = 4 * 1024 * 1024;
+
+/// The number of chunks in a file of `size` bytes: `ceil(size / CHUNK_SIZE)`.
+/// A zero-byte file has no chunks.
+#[must_use]
+pub fn chunk_count(size: u64) -> u64 {
+    size.div_ceil(u64::from(CHUNK_SIZE))
+}
+
+/// The length of chunk `index` of a file of `size` bytes, or `None` when the
+/// file has no such chunk.
+#[must_use]
+pub fn chunk_len(size: u64, index: u64) -> Option<u32> {
+    if index >= chunk_count(size) {
+        return None;
+    }
+    let chunk = u64::from(CHUNK_SIZE);
+    // `index < chunk_count`, so `index * chunk < size` and cannot overflow.
+    let start = index.checked_mul(chunk)?;
+    let left = size.checked_sub(start)?;
+    u32::try_from(left.min(chunk)).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_math_at_the_edges() {
+        let c = u64::from(CHUNK_SIZE);
+        assert_eq!(chunk_count(0), 0);
+        assert_eq!(chunk_count(1), 1);
+        assert_eq!(chunk_count(c), 1);
+        assert_eq!(chunk_count(c + 1), 2);
+        assert_eq!(chunk_count(u64::MAX), u64::MAX / c + 1);
+        assert_eq!(chunk_len(c + 1, 0), Some(CHUNK_SIZE));
+        assert_eq!(chunk_len(c + 1, 1), Some(1));
+        assert_eq!(chunk_len(c + 1, 2), None);
+        assert_eq!(chunk_len(0, 0), None);
+        assert!(chunk_len(u64::MAX, u64::MAX / c).is_some());
+    }
+}
