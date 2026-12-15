@@ -15,6 +15,47 @@
 use atlas_hop::frame::{Frame, ReplyCode};
 use atlas_hop::manifest::Entry;
 
+fn journals() -> Vec<(&'static str, Vec<u8>)> {
+    use atlas_hop::journal::Record;
+    let mut valid = Vec::new();
+    for r in [
+        Record::Header {
+            manifest_hash: [1; 32],
+        },
+        Record::Name {
+            entry: 0,
+            path: "d (2)".into(),
+        },
+        Record::Chunk {
+            file: 0,
+            index: 0,
+            hash: [2; 32],
+        },
+        Record::Chunk {
+            file: 0,
+            index: 1,
+            hash: [3; 32],
+        },
+        Record::Complete {
+            file: 1,
+            hash: [4; 32],
+        },
+        Record::Reset { file: 0 },
+    ] {
+        r.encode(&mut valid).unwrap();
+    }
+    let mut torn = valid.clone();
+    torn.truncate(torn.len() - 11);
+    let mut flipped = valid.clone();
+    let mid = flipped.len() / 2;
+    flipped[mid] ^= 0x10;
+    vec![
+        ("journal-valid", valid),
+        ("journal-torn", torn),
+        ("journal-flipped", flipped),
+    ]
+}
+
 fn streams() -> Vec<(&'static str, Vec<u8>)> {
     let hello = Frame::Hello {
         version: atlas_hop::PROTOCOL_VERSION,
@@ -56,7 +97,30 @@ fn streams() -> Vec<(&'static str, Vec<u8>)> {
     for f in [&page, &end] {
         f.encode(&mut manifest_only).unwrap();
     }
-    vec![("session", whole), ("manifest", manifest_only)]
+    let mut resume = Vec::new();
+    for f in [
+        Frame::Resume {
+            last: false,
+            entries: vec![
+                atlas_hop::frame::ResumeEntry {
+                    file: 0,
+                    held: atlas_hop::frame::Held::Ranges(vec![(0, 2), (5, 1)]),
+                },
+                atlas_hop::frame::ResumeEntry {
+                    file: 1,
+                    held: atlas_hop::frame::Held::Complete,
+                },
+            ],
+        },
+        Frame::Finished { files: 2, bytes: 5 },
+    ] {
+        f.encode(&mut resume).unwrap();
+    }
+    vec![
+        ("session", whole),
+        ("manifest", manifest_only),
+        ("resume", resume),
+    ]
 }
 
 #[test]
@@ -80,5 +144,10 @@ fn write_fuzz_seeds() {
     std::fs::create_dir_all(&dir).unwrap();
     for (name, bytes) in streams() {
         std::fs::write(std::path::Path::new(&dir).join(name), bytes).unwrap();
+    }
+    let jdir = std::path::Path::new(&dir).join("../journal");
+    std::fs::create_dir_all(&jdir).unwrap();
+    for (name, bytes) in journals() {
+        std::fs::write(jdir.join(name), bytes).unwrap();
     }
 }

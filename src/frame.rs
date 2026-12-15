@@ -22,6 +22,14 @@ const REPLY: u8 = 4;
 const CHUNK: u8 = 5;
 const FILE_DONE: u8 = 6;
 const CANCEL: u8 = 7;
+const RESUME: u8 = 8;
+const FINISHED: u8 = 9;
+
+/// Most entries in one resume frame.
+pub const MAX_RESUME_ENTRIES: usize = 8192;
+/// Most chunk ranges in one resume entry. A receiver with more reports fewer:
+/// the sender then resends some chunks, which is safe.
+pub const MAX_RESUME_RANGES: usize = 4096;
 
 /// Bytes before the data in a chunk frame: file index (4) and chunk index (8).
 const CHUNK_HEAD: usize = 12;
@@ -45,6 +53,8 @@ pub fn payload_cap(kind: u8) -> Option<u32> {
         REPLY | CANCEL => 1,
         CHUNK => CHUNK_CAP,
         FILE_DONE => FILE_DONE_CAP,
+        RESUME => manifest::MAX_PAGE_BYTES,
+        FINISHED => 16,
         _ => return None,
     })
 }
@@ -85,6 +95,25 @@ pub enum ReplyCode {
     Decline,
     /// The receiver cannot take a transfer now.
     Busy,
+}
+
+/// What the receiver already holds of one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Held {
+    /// The whole file is in place.
+    Complete,
+    /// These chunks (`start`, `len`: a half-open range of chunk indexes), each
+    /// range non-empty.
+    Ranges(Vec<(u64, u64)>),
+}
+
+/// One entry of a resume frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeEntry {
+    /// File number, as in [`Frame::Chunk`].
+    pub file: u32,
+    /// What the receiver has of it.
+    pub held: Held,
 }
 
 /// One message.
@@ -133,6 +162,23 @@ pub enum Frame<'a> {
     },
     /// Stop the transfer; the byte is a reason code.
     Cancel(u8),
+    /// After the reply: what the receiver already holds from an earlier try.
+    /// Sent in as many frames as needed; `last` ends the list. Advisory: the
+    /// receiver may report less than it has, and the sender checks every entry
+    /// against its manifest.
+    Resume {
+        /// True on the final frame.
+        last: bool,
+        /// Files with something held.
+        entries: Vec<ResumeEntry>,
+    },
+    /// Receiver to sender at the very end: everything is verified and in place.
+    Finished {
+        /// Files in place.
+        files: u64,
+        /// Bytes in those files.
+        bytes: u64,
+    },
 }
 
 impl<'a> Frame<'a> {
@@ -213,6 +259,48 @@ impl<'a> Frame<'a> {
                 hash: c.hash()?,
             },
             CANCEL => Self::Cancel(c.u8()?),
+            RESUME => {
+                let last = match c.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(Error::Invalid("resume flag")),
+                };
+                let count = usize::try_from(c.u32()?).map_err(|_| Error::TooMany("resume"))?;
+                if count > MAX_RESUME_ENTRIES {
+                    return Err(Error::TooMany("resume entries"));
+                }
+                let mut entries = Vec::with_capacity(count.min(payload.len() / 5));
+                for _ in 0..count {
+                    let file = c.u32()?;
+                    let held = match c.u8()? {
+                        0 => Held::Complete,
+                        1 => {
+                            let n = usize::try_from(c.u32()?)
+                                .map_err(|_| Error::TooMany("resume ranges"))?;
+                            if n == 0 || n > MAX_RESUME_RANGES {
+                                return Err(Error::Invalid("resume ranges"));
+                            }
+                            let mut ranges = Vec::with_capacity(n.min(payload.len() / 16));
+                            for _ in 0..n {
+                                let start = c.u64()?;
+                                let len = c.u64()?;
+                                if len == 0 || start.checked_add(len).is_none() {
+                                    return Err(Error::Invalid("resume range"));
+                                }
+                                ranges.push((start, len));
+                            }
+                            Held::Ranges(ranges)
+                        }
+                        _ => return Err(Error::Invalid("resume kind")),
+                    };
+                    entries.push(ResumeEntry { file, held });
+                }
+                Self::Resume { last, entries }
+            }
+            FINISHED => Self::Finished {
+                files: c.u64()?,
+                bytes: c.u64()?,
+            },
             other => return Err(Error::UnknownFrame(other)),
         };
         if !c.is_empty() {
@@ -288,6 +376,42 @@ impl<'a> Frame<'a> {
             Self::Cancel(reason) => {
                 body.push(*reason);
                 CANCEL
+            }
+            Self::Resume { last, entries } => {
+                if entries.len() > MAX_RESUME_ENTRIES {
+                    return Err(Error::TooMany("resume entries"));
+                }
+                body.push(u8::from(*last));
+                let count = u32::try_from(entries.len()).map_err(|_| Error::Invalid("length"))?;
+                body.extend_from_slice(&count.to_le_bytes());
+                for e in entries {
+                    body.extend_from_slice(&e.file.to_le_bytes());
+                    match &e.held {
+                        Held::Complete => body.push(0),
+                        Held::Ranges(ranges) => {
+                            if ranges.is_empty() || ranges.len() > MAX_RESUME_RANGES {
+                                return Err(Error::Invalid("resume ranges"));
+                            }
+                            body.push(1);
+                            let n = u32::try_from(ranges.len())
+                                .map_err(|_| Error::Invalid("length"))?;
+                            body.extend_from_slice(&n.to_le_bytes());
+                            for &(start, len) in ranges {
+                                if len == 0 || start.checked_add(len).is_none() {
+                                    return Err(Error::Invalid("resume range"));
+                                }
+                                body.extend_from_slice(&start.to_le_bytes());
+                                body.extend_from_slice(&len.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+                RESUME
+            }
+            Self::Finished { files, bytes } => {
+                body.extend_from_slice(&files.to_le_bytes());
+                body.extend_from_slice(&bytes.to_le_bytes());
+                FINISHED
             }
         };
         let len = u32::try_from(body.len()).map_err(|_| Error::Invalid("length"))?;
@@ -394,6 +518,54 @@ mod tests {
             hash: [2; HASH_LEN],
         });
         round_trip(&Frame::Cancel(4));
+        round_trip(&Frame::Resume {
+            last: true,
+            entries: vec![
+                ResumeEntry {
+                    file: 1,
+                    held: Held::Complete,
+                },
+                ResumeEntry {
+                    file: 2,
+                    held: Held::Ranges(vec![(0, 3), (7, 1)]),
+                },
+            ],
+        });
+        round_trip(&Frame::Finished {
+            files: 3,
+            bytes: 99,
+        });
+    }
+
+    #[test]
+    fn hostile_resume_frames_are_refused() {
+        let frame = |body: &[u8]| {
+            let mut v = vec![RESUME];
+            v.extend_from_slice(&u32::try_from(body.len()).unwrap().to_le_bytes());
+            v.extend_from_slice(body);
+            Frame::parse(&v).is_ok()
+        };
+        // Claims 8,193 entries.
+        let mut b = vec![1u8];
+        b.extend_from_slice(&8193u32.to_le_bytes());
+        assert!(!frame(&b));
+        // Claims a million entries but carries none.
+        let mut b = vec![1u8];
+        b.extend_from_slice(&1_000_000u32.to_le_bytes());
+        assert!(!frame(&b));
+        // A zero-length range, an overflowing range, an empty range list.
+        for ranges in [&[(5u64, 0u64)][..], &[(u64::MAX, 2)][..], &[][..]] {
+            let mut b = vec![1u8];
+            b.extend_from_slice(&1u32.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.push(1);
+            b.extend_from_slice(&u32::try_from(ranges.len()).unwrap().to_le_bytes());
+            for (s, l) in ranges {
+                b.extend_from_slice(&s.to_le_bytes());
+                b.extend_from_slice(&l.to_le_bytes());
+            }
+            assert!(!frame(&b));
+        }
     }
 
     #[test]

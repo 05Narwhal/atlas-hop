@@ -143,6 +143,41 @@ pub fn decode_page(payload: &[u8]) -> Result<Vec<Entry>, Error> {
 /// Bytes of an entry with a one-byte path: kind, size, mtime, length, path.
 const MIN_ENTRY_BYTES: usize = 1 + 8 + 8 + 2 + 1;
 
+/// Hashes the manifest as it goes by on the wire: the raw payload of every
+/// page, then the totals. Both sides compute it from the same bytes, and the
+/// receiver names its journal after it, so a transfer resumes only against
+/// the identical manifest (same names, sizes and times).
+#[derive(Debug, Clone)]
+pub struct ManifestHasher(blake3::Hasher);
+
+impl Default for ManifestHasher {
+    fn default() -> Self {
+        Self(blake3::Hasher::new_derive_key(
+            "atlas-hop 2026-12 manifest hash v1",
+        ))
+    }
+}
+
+impl ManifestHasher {
+    /// A fresh hasher.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds the payload of one manifest page frame.
+    pub fn page(&mut self, payload: &[u8]) {
+        self.0.update(&(payload.len() as u64).to_le_bytes());
+        self.0.update(payload);
+    }
+
+    /// The hash over the pages added so far.
+    #[must_use]
+    pub fn finish(&self) -> [u8; crate::frame::HASH_LEN] {
+        *self.0.finalize().as_bytes()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Seen {
     File,

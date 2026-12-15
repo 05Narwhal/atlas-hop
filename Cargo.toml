@@ -15,6 +15,16 @@ authors = ["Julian A. Loy"]
 [dependencies]
 # Case and normalisation folding, to find names that collide on a case-insensitive receiver.
 atlas-casefold = { version = "26.1.1-a", path = "../atlas-casefold" }
+# QUIC. Ring as the crypto provider (already in the app's lock; aws-lc-rs would add a C build).
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+# The identity: a self-signed Ed25519 certificate.
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring"] }
+# Chunk, file and manifest hashes.
+blake3 = "1.8.7"
+# The runtime quinn runs on; the engine owns one so its API stays blocking.
+tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
+bytes = "1"
 
 [lints.rust]
 unsafe_code = "forbid"

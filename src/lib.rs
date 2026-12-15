@@ -41,6 +41,7 @@
 
 pub mod error;
 pub mod frame;
+pub mod journal;
 pub mod manifest;
 pub mod path;
 
