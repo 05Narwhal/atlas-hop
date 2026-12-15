@@ -810,7 +810,7 @@ async fn pinning_refuses_unlisted_peers_both_ways() {
         }
     };
     assert!(
-        !matches!(accepting.await.unwrap(), Ok(_)),
+        accepting.await.unwrap().is_err(),
         "the server must not accept an unlisted client"
     );
     let _ = used;
