@@ -81,8 +81,10 @@ pub struct PairPrompt {
 pub trait PairUi: Send + Sync + 'static {
     /// Another device asks to pair with this one. Asked before this device
     /// answers at all, so a device that is not wanted costs the user one
-    /// refusal and nothing more. Return false to refuse.
-    fn request(&self, peer: &PairPeer) -> bool;
+    /// refusal and nothing more. Return false to refuse. `cancel` is set when
+    /// the request is no longer wanted (timeout, connection lost): a dialog
+    /// that polls it can close itself.
+    fn request(&self, peer: &PairPeer, cancel: &CancelToken) -> bool;
     /// Both screens show the code: true if the user says it matches the other
     /// screen.
     fn confirm(&self, prompt: &PairPrompt) -> bool;
@@ -501,9 +503,9 @@ pub(crate) async fn respond(
     }
     let mut ticket = guard.begin()?;
     let cancel = CancelToken::new();
-    let (ui2, peer) = (ui.clone(), theirs.peer.clone());
+    let (ui2, peer, c2) = (ui.clone(), theirs.peer.clone(), cancel.clone());
     if !matches!(
-        ask_user(&cancel, move || ui2.request(&peer)).await,
+        ask_user(&cancel, move || ui2.request(&peer, &c2)).await,
         Ok(true)
     ) {
         return Err(PairError::Declined);
@@ -567,7 +569,7 @@ mod tests {
     }
 
     impl PairUi for Script {
-        fn request(&self, _: &PairPeer) -> bool {
+        fn request(&self, _: &PairPeer, _: &CancelToken) -> bool {
             self.requests.fetch_add(1, Ordering::SeqCst);
             self.answer
         }
@@ -664,7 +666,7 @@ mod tests {
                 confirm: bool,
             }
             impl PairUi for Split {
-                fn request(&self, _: &PairPeer) -> bool {
+                fn request(&self, _: &PairPeer, _: &CancelToken) -> bool {
                     self.request
                 }
                 fn confirm(&self, _: &PairPrompt) -> bool {
@@ -819,6 +821,59 @@ mod tests {
                 "case {case}: no code shown"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_honest_side_never_reveals_before_it_has_the_peers_commitment() {
+        // This is what defeats an adaptive man in the middle: a nonce shown
+        // before the other side committed could be answered with a chosen one.
+        let (a, b) = (party(Visibility::Everyone), party(Visibility::Everyone));
+        let ua = Script::new(true);
+        let (ep, id) = (b.ep.clone(), b.id.clone());
+        let scripted = tokio::spawn(async move {
+            let conn = ep.accept().await.unwrap().await.unwrap();
+            let (mut tx, rx) = conn.accept_bi().await.unwrap();
+            let mut reader = FrameReader::new(rx);
+            let h = reader.next().await.unwrap().unwrap();
+            let theirs = parse_commit(h.kind, &reader.buf).unwrap();
+            // We have not committed: nothing, in particular no reveal, may
+            // arrive however long we wait.
+            let early = tokio::time::timeout(Duration::from_millis(600), reader.next()).await;
+            assert!(
+                early.is_err(),
+                "the initiator sent something before our commitment"
+            );
+            let exporter = tls::exporter(&conn, EXPORTER_LABEL).unwrap();
+            let nonce = tls::random32().unwrap();
+            write_frame(
+                &mut tx,
+                &Frame::PairCommit {
+                    version: PROTOCOL_VERSION,
+                    name: "scripted",
+                    fingerprint: id.fingerprint(),
+                    commit: commit_of(&id.fingerprint(), &exporter, &nonce),
+                },
+            )
+            .await
+            .unwrap();
+            // Now, and only now, the reveal follows, and it matches.
+            let h = read_next(&mut reader, Duration::from_secs(5))
+                .await
+                .unwrap();
+            let Frame::PairReveal { nonce: n } =
+                Frame::decode_payload(h.kind, &reader.buf).unwrap()
+            else {
+                panic!("expected a reveal");
+            };
+            assert_eq!(
+                commit_of(&theirs.peer.fingerprint, &exporter, &n),
+                theirs.commit
+            );
+            conn.close(0u32.into(), b"");
+        });
+        let got = pair(&a, &b, ua).await;
+        scripted.await.unwrap();
+        assert!(got.is_err(), "the scripted peer never confirms");
     }
 
     #[test]

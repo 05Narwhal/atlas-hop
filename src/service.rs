@@ -157,7 +157,7 @@ impl PairHandle {
 
 /// A running Hop: listener, announcements and the list of nearby devices.
 pub struct Service {
-    rt: Runtime,
+    rt: Option<Runtime>,
     endpoint: quinn::Endpoint,
     shared: Arc<Shared>,
     net: NetConfig,
@@ -209,7 +209,7 @@ impl Service {
             (None, None)
         };
         let svc = Self {
-            rt,
+            rt: Some(rt),
             endpoint,
             shared,
             net: cfg.net,
@@ -358,7 +358,7 @@ impl Service {
             *to,
         );
         let (p, c) = (progress.clone(), cancel.clone());
-        let task = self.rt.spawn(async move {
+        let task = self.rt().spawn(async move {
             let conn = net::connect_expecting(&ep, &id, addr, Expect::Device(to), cfg).await?;
             send(&conn, plan, &opts, p, c).await
         });
@@ -366,7 +366,7 @@ impl Service {
             progress,
             cancel,
             task,
-            self.rt.handle().clone(),
+            self.rt().handle().clone(),
         ))
     }
 
@@ -381,14 +381,22 @@ impl Service {
             .lock()
             .map(|s| s.name.clone())
             .unwrap_or_default();
-        let task = self.rt.spawn(async move {
+        let task = self.rt().spawn(async move {
             let ui: Arc<dyn PairUi> = sh.ui.clone();
             pair::initiate(&ep, &sh.identity, &name, addr, cfg, &sh.store, &ui).await
         });
         PairHandle {
             task,
-            handle: self.rt.handle().clone(),
+            handle: self.rt().handle().clone(),
         }
+    }
+}
+
+impl Service {
+    fn rt(&self) -> &Runtime {
+        // Only `Drop` takes the runtime out.
+        #[allow(clippy::expect_used)]
+        self.rt.as_ref().expect("the runtime lives until drop")
     }
 }
 
@@ -396,6 +404,12 @@ impl Drop for Service {
     fn drop(&mut self) {
         self.accept.abort();
         self.endpoint.close(0u32.into(), b"shutting down");
+        // A dropped runtime waits for every blocking task, and the dialogs are
+        // blocking callbacks the application may be answering on the thread
+        // that is dropping us: never wait for them.
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
+        }
     }
 }
 

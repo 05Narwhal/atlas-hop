@@ -20,7 +20,9 @@ use crate::send::{SendOptions, SendOutcome, send};
 use crate::session::{CancelToken, HopError, Progress};
 use crate::tls::{Identity, PeerPolicy, TlsError};
 
-/// A running Hop endpoint.
+/// A running Hop endpoint. **No pairing gate:** it admits peers by whatever
+/// [`PeerPolicy`] it is given and consents as [`ReceiveOptions`] say. For tests
+/// and tools; the application uses [`crate::service::Service`].
 pub struct Node {
     rt: Runtime,
     endpoint: quinn::Endpoint,

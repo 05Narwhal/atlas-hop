@@ -621,7 +621,9 @@ fn finished_file_ok(shared: &Shared, file: u32, claimed: &[u8; HASH_LEN], full: 
     file_hash(hashes.iter()) == *claimed
 }
 
-/// Receives one offer over `conn` into `opts.dest`. The sender must be running
+/// Receives one offer over `conn` into `opts.dest`. **No pairing gate:** who
+/// may connect is the caller's business (tests and tools); the application
+/// goes through [`crate::service::Service`]. The sender must be running
 /// [`crate::send::send`].
 ///
 /// # Errors

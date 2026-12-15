@@ -52,7 +52,8 @@ fn transport(cfg: NetConfig) -> Arc<TransportConfig> {
 }
 
 /// Opens a UDP endpoint on `bind` that accepts connections and can connect
-/// out, presenting `identity` and admitting peers by `policy`.
+/// out (**no pairing gate**: for tests and tools; the application uses
+/// [`crate::service::Service`]), presenting `identity` and admitting peers by `policy`.
 ///
 /// # Errors
 /// [`TlsError`] for a bad identity, or the socket error as text.

@@ -100,8 +100,14 @@ impl Identity {
             Ok(bytes) => Self::from_file_bytes(&bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let id = Self::generate()?;
-                write_private(path, &id.to_file_bytes()).map_err(err)?;
-                Ok(id)
+                match write_private(path, &id.to_file_bytes()) {
+                    Ok(()) => Ok(id),
+                    // Another instance made one first: use that one.
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        Self::from_file_bytes(&std::fs::read(path).map_err(err)?)
+                    }
+                    Err(e) => Err(err(e)),
+                }
             }
             Err(e) => Err(err(e)),
         }
@@ -404,30 +410,33 @@ pub fn peer_fingerprint(conn: &quinn::Connection) -> Option<Fingerprint> {
     certs.first().map(|c| fingerprint_of(c.as_ref()))
 }
 
-#[cfg(unix)]
+/// Writes the identity file so that it is either absent or whole, and never
+/// replaces one that exists: the bytes go to a temporary file that is synced,
+/// then are linked to the final name (which fails with `AlreadyExists` when
+/// another instance got there first).
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    f.write_all(bytes)?;
-    f.sync_all()
-}
-
-#[cfg(not(unix))]
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    // The file lives in the user's profile, which Windows already restricts
-    // to the user; `create_new` refuses to replace an identity that exists.
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
-    f.write_all(bytes)?;
-    f.sync_all()
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let tmp = std::path::PathBuf::from(tmp);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Owner only; Windows keeps the file in the user's profile, which it
+        // already restricts to the user.
+        opts.mode(0o600);
+    }
+    let result = (|| {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::hard_link(&tmp, path)
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    result
 }
 
 /// Lower-case hex of a fingerprint (for logs and the pairing screen).

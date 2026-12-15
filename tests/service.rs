@@ -48,7 +48,7 @@ impl Ui {
 }
 
 impl PairUi for Ui {
-    fn request(&self, _: &PairPeer) -> bool {
+    fn request(&self, _: &PairPeer, _: &CancelToken) -> bool {
         self.pair_ok
     }
     fn confirm(&self, p: &PairPrompt) -> bool {
