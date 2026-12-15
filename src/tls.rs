@@ -281,6 +281,11 @@ pub fn server_config(
         .with_single_cert(chain, key.into())
         .map_err(err)?;
     cfg.alpn_protocols = vec![ALPN.to_vec()];
+    // No session tickets: a resumed TLS 1.3 session skips the certificate
+    // check, so a peer the policy has since forgotten would get back in. Every
+    // connection runs the full handshake and the pin check.
+    cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    cfg.send_tls13_tickets = 0;
     QuicServerConfig::try_from(cfg).map_err(err)
 }
 
@@ -301,6 +306,7 @@ pub fn client_config(
         .with_client_auth_cert(chain, key.into())
         .map_err(err)?;
     cfg.alpn_protocols = vec![ALPN.to_vec()];
+    cfg.resumption = rustls::client::Resumption::disabled();
     QuicClientConfig::try_from(cfg).map_err(err)
 }
 

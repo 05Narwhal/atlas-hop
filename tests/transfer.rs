@@ -972,3 +972,55 @@ fn small_file_floor() {
         );
     }
 }
+
+/// A policy that can be flipped while the endpoints live (H2's "forget this
+/// device"). It must be consulted on *every* connection: a TLS session ticket
+/// from an earlier handshake must not let a forgotten peer skip the check.
+struct Flip(std::sync::atomic::AtomicBool);
+
+impl atlas_hop::tls::PeerPolicy for Flip {
+    fn allow(&self, _: &atlas_hop::tls::Fingerprint) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forgotten_peer_cannot_resume_a_tls_session() {
+    use std::sync::atomic::Ordering;
+    let lo: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let cfg = NetConfig::default();
+    let (a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let server_policy = Arc::new(Flip(true.into()));
+    let client_policy = Arc::new(Flip(true.into()));
+    let server = endpoint(&b, server_policy.clone(), lo, cfg).unwrap();
+    let client = endpoint(&a, client_policy.clone(), lo, cfg).unwrap();
+    let addr = server.local_addr().unwrap();
+    let accepting = tokio::spawn({
+        let server = server.clone();
+        async move {
+            while let Some(i) = server.accept().await {
+                tokio::spawn(async move {
+                    if let Ok(conn) = i.await {
+                        // Hold it open a moment, as a real session would.
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        drop(conn);
+                    }
+                });
+            }
+        }
+    });
+    // First connection: allowed. Let tickets arrive, then close.
+    let c1 = connect(&client, addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    c1.close(0u32.into(), b"done");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Both sides forget each other.
+    server_policy.0.store(false, Ordering::SeqCst);
+    client_policy.0.store(false, Ordering::SeqCst);
+    let second = connect(&client, addr).await;
+    assert!(
+        second.is_err(),
+        "a forgotten peer must fail the handshake, not resume"
+    );
+    accepting.abort();
+}
