@@ -24,6 +24,8 @@ rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "
 blake3 = "1.8.7"
 # The runtime quinn runs on; the engine owns one so its API stays blocking.
 tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
+# mDNS announce and browse (0.23.0, released 2026-12-14; Apache-2.0 OR MIT).
+mdns-sd = { version = "0.23", default-features = false }
 # Zero-copy hand-off of chunk frames to QUIC (already a dependency of quinn; 1.12.2 released 2026-11-17).
 bytes = "1"
 

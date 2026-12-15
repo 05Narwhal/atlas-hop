@@ -131,7 +131,7 @@ async fn run(
     Result<atlas_hop::send::SendOutcome, HopError>,
     Result<atlas_hop::recv::ReceiveOutcome, HopError>,
 ) {
-    let opts_r = ReceiveOptions::new(dest, "receiver", p.r_id.fingerprint());
+    let opts_r = ReceiveOptions::new(dest, "receiver", p.r_id.fingerprint()).accept_all();
     let recv_ep = p.receiver.clone();
     let rprog = Progress::new();
     let sprog = Progress::new();
@@ -226,7 +226,7 @@ async fn declining_leaves_nothing_behind() {
     std::fs::write(src.join("f.bin"), fill(1000, 3)).unwrap();
     let plan = Arc::new(SendPlan::new(&[src.join("f.bin")]).unwrap());
     let p = pair(NetConfig::default());
-    let mut opts_r = ReceiveOptions::new(&dest, "receiver", p.r_id.fingerprint());
+    let mut opts_r = ReceiveOptions::new(&dest, "receiver", p.r_id.fingerprint()).accept_all();
     opts_r.consent = Arc::new(|_| atlas_hop::frame::ReplyCode::Decline);
     let recv_ep = p.receiver.clone();
     let incoming = tokio::spawn(async move {
@@ -251,7 +251,7 @@ async fn declining_leaves_nothing_behind() {
 /// (a crash: nothing is flushed, the connection just goes). Returns whether
 /// the transfer got to finish first.
 async fn run_and_cut(p: &Pair, plan: Arc<SendPlan>, dest: &Path, cut_at: u64) -> bool {
-    let opts_r = ReceiveOptions::new(dest, "receiver", p.r_id.fingerprint());
+    let opts_r = ReceiveOptions::new(dest, "receiver", p.r_id.fingerprint()).accept_all();
     let recv_ep = p.receiver.clone();
     let r_progress = Progress::new();
     let rp = r_progress.clone();
@@ -428,7 +428,7 @@ async fn a_dropped_link_is_an_interruption_and_the_next_session_resumes() {
         let relay = link(p.recv_addr, 1).await; // one percent loss all along
         let r_progress = Progress::new();
         let (opts_r, recv_ep, rp) = (
-            ReceiveOptions::new(&dest, "receiver", p.r_id.fingerprint()),
+            ReceiveOptions::new(&dest, "receiver", p.r_id.fingerprint()).accept_all(),
             p.receiver.clone(),
             r_progress.clone(),
         );
@@ -516,7 +516,7 @@ async fn a_cancel_by_the_receiving_user_deletes_the_partial_files() {
     let cancel = CancelToken::new();
     let r_progress = Progress::new();
     let (opts_r, recv_ep, rp, c2) = (
-        ReceiveOptions::new(&dest, "receiver", p.r_id.fingerprint()),
+        ReceiveOptions::new(&dest, "receiver", p.r_id.fingerprint()).accept_all(),
         p.receiver.clone(),
         r_progress.clone(),
         cancel.clone(),

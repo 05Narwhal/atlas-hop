@@ -73,6 +73,60 @@ pub fn endpoint(
     Ok(ep)
 }
 
+/// Whom an outgoing connection may end at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expect {
+    /// Only the device with this certificate fingerprint (a trusted device:
+    /// anyone else answering at that address is refused in the handshake, so
+    /// no file is ever offered to an impostor).
+    Device(tls::Fingerprint),
+    /// Any device, to pair with it: nothing but pairing frames may follow, and
+    /// the code both users compare is what authenticates the peer.
+    Pairing,
+}
+
+/// Opens a UDP endpoint that only accepts connections (admitting peers by
+/// `policy`) and connects out per call with [`connect_expecting`].
+///
+/// # Errors
+/// [`TlsError`] for a bad identity, or the socket error as text.
+pub fn server_endpoint(
+    identity: &Identity,
+    policy: Arc<dyn PeerPolicy>,
+    bind: SocketAddr,
+    cfg: NetConfig,
+) -> Result<Endpoint, TlsError> {
+    let mut server = ServerConfig::with_crypto(Arc::new(tls::server_config(identity, policy)?));
+    server.transport_config(transport(cfg));
+    Endpoint::server(server, bind).map_err(|e| TlsError(e.to_string()))
+}
+
+/// Connects to `addr`, accepting only the peer `expect` names.
+///
+/// # Errors
+/// The connection error as text; a pinned handshake that meets another
+/// certificate fails here.
+pub async fn connect_expecting(
+    ep: &Endpoint,
+    identity: &Identity,
+    addr: SocketAddr,
+    expect: Expect,
+    cfg: NetConfig,
+) -> Result<quinn::Connection, crate::session::HopError> {
+    let policy: Arc<dyn PeerPolicy> = match expect {
+        Expect::Device(fp) => Arc::new(tls::AllowList(vec![fp])),
+        Expect::Pairing => Arc::new(tls::AllowAll),
+    };
+    let tls_cfg = tls::client_config(identity, policy)
+        .map_err(|e| crate::session::HopError::Connection(e.to_string()))?;
+    let mut client = ClientConfig::new(Arc::new(tls_cfg));
+    client.transport_config(transport(cfg));
+    ep.connect_with(client, addr, SERVER_NAME)
+        .map_err(|e| crate::session::HopError::Connection(e.to_string()))?
+        .await
+        .map_err(Into::into)
+}
+
 /// Connects to a Hop peer at `addr`.
 ///
 /// # Errors

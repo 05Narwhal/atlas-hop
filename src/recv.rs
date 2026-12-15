@@ -87,17 +87,29 @@ pub struct ReceiveOptions {
 }
 
 impl ReceiveOptions {
-    /// Options that accept everything into `dest`, for the host platform.
+    /// Options for the host platform that **decline every offer** until a
+    /// consent policy is set (`consent` field or [`ReceiveOptions::accept_all`]).
     #[must_use]
     pub fn new(dest: &Path, name: &str, fingerprint: Fingerprint) -> Self {
         Self {
             dest: dest.to_owned(),
             name: name.to_owned(),
             fingerprint,
-            consent: Arc::new(|_| ReplyCode::Accept),
+            consent: Arc::new(|_| ReplyCode::Decline),
             policy: names::host_policy(),
             verify_finished: false,
         }
+    }
+}
+
+impl ReceiveOptions {
+    /// Accepts every offer. Only for tests and tools that have already
+    /// decided whom to trust: the application's receive path goes through the
+    /// [`crate::service::Service`], which asks the user.
+    #[must_use]
+    pub fn accept_all(mut self) -> Self {
+        self.consent = Arc::new(|_| ReplyCode::Accept);
+        self
     }
 }
 
@@ -622,9 +634,28 @@ pub async fn receive(
     progress: Arc<Progress>,
     cancel: CancelToken,
 ) -> Result<ReceiveOutcome, HopError> {
+    receive_on(conn, None, opts, progress, cancel).await
+}
+
+/// The stream a session opened and its first frame, already read: the
+/// service looks at it to tell a pairing from a transfer.
+pub(crate) struct Opened {
+    pub(crate) tx: quinn::SendStream,
+    pub(crate) reader: FrameReader,
+    pub(crate) kind: u8,
+}
+
+/// Like [`receive`], for a session whose first frame the caller has read.
+pub(crate) async fn receive_on(
+    conn: &quinn::Connection,
+    first: Option<Opened>,
+    opts: &ReceiveOptions,
+    progress: Arc<Progress>,
+    cancel: CancelToken,
+) -> Result<ReceiveOutcome, HopError> {
     let slots: Arc<Slots> = Arc::default();
     let result = tokio::select! {
-        r = receive_inner(conn, opts, progress, slots.clone()) => r,
+        r = receive_inner(conn, first, opts, progress, slots.clone()) => r,
         () = cancel.cancelled() => Err(HopError::Cancelled),
     };
     let dir = slots.dir.lock().ok().and_then(|d| d.clone());
@@ -659,22 +690,29 @@ pub async fn receive(
 #[allow(clippy::too_many_lines)]
 async fn receive_inner(
     conn: &quinn::Connection,
+    first: Option<Opened>,
     opts: &ReceiveOptions,
     progress: Arc<Progress>,
     slots: Arc<Slots>,
 ) -> Result<ReceiveOutcome, HopError> {
     let sender_fp = crate::tls::peer_fingerprint(conn)
         .ok_or_else(|| HopError::Connection("the peer presented no certificate".into()))?;
-    let (mut tx, rx) = conn.accept_bi().await?;
-    let mut reader = FrameReader::new(rx);
+    let (mut tx, mut reader, kind) = match first {
+        Some(o) => (o.tx, o.reader, o.kind),
+        None => {
+            let (tx, rx) = conn.accept_bi().await?;
+            let mut reader = FrameReader::new(rx);
+            let h = reader.next().await?.ok_or(Error::Truncated)?;
+            (tx, reader, h.kind)
+        }
+    };
 
     // Hello, then the manifest pages, hashed as they arrive.
-    let h = reader.next().await?.ok_or(Error::Truncated)?;
     let Frame::Hello {
         version,
         name,
         fingerprint,
-    } = Frame::decode_payload(h.kind, &reader.buf)?
+    } = Frame::decode_payload(kind, &reader.buf)?
     else {
         return Err(Error::Invalid("expected hello").into());
     };

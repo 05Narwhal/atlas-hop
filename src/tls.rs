@@ -88,6 +88,67 @@ impl Identity {
         Self { cert, key }
     }
 
+    /// Loads the identity stored at `path`, or makes one and stores it there.
+    /// The file holds the private key: it is created with the owner's
+    /// permissions only where the platform has such a notion, and a damaged
+    /// file is an error (a new identity would silently unpair every device).
+    ///
+    /// # Errors
+    /// [`TlsError`] for I/O failures or a damaged file.
+    pub fn load_or_create(path: &std::path::Path) -> Result<Self, TlsError> {
+        match std::fs::read(path) {
+            Ok(bytes) => Self::from_file_bytes(&bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let id = Self::generate()?;
+                write_private(path, &id.to_file_bytes()).map_err(err)?;
+                Ok(id)
+            }
+            Err(e) => Err(err(e)),
+        }
+    }
+
+    fn to_file_bytes(&self) -> Vec<u8> {
+        let mut out = b"HOPI\x01".to_vec();
+        for part in [&self.cert, &self.key] {
+            out.extend_from_slice(&u32::try_from(part.len()).unwrap_or(0).to_le_bytes());
+            out.extend_from_slice(part);
+        }
+        let check = blake3::hash(&out);
+        out.extend_from_slice(check.as_bytes().get(..8).unwrap_or(&[]));
+        out
+    }
+
+    fn from_file_bytes(bytes: &[u8]) -> Result<Self, TlsError> {
+        use crate::frame::Cursor;
+        let bad = || TlsError("identity file is damaged".into());
+        if bytes.len() > 64 * 1024 {
+            return Err(bad());
+        }
+        let body_len = bytes.len().checked_sub(8).ok_or_else(bad)?;
+        let (body, check) = bytes.split_at_checked(body_len).ok_or_else(bad)?;
+        if blake3::hash(body).as_bytes().get(..8) != Some(check) {
+            return Err(bad());
+        }
+        let mut c = Cursor::new(body);
+        if c.take(5).map_err(|_| bad())? != b"HOPI\x01" {
+            return Err(bad());
+        }
+        let mut parts = Vec::new();
+        for _ in 0..2 {
+            let n = usize::try_from(c.u32().map_err(|_| bad())?).map_err(|_| bad())?;
+            parts.push(c.take(n).map_err(|_| bad())?.to_vec());
+        }
+        if !c.is_empty() {
+            return Err(bad());
+        }
+        let key = parts.pop().ok_or_else(bad)?;
+        let cert = parts.pop().ok_or_else(bad)?;
+        // The key must match the certificate, or every handshake fails later.
+        let id = Self { cert, key };
+        server_config(&id, Arc::new(AllowAll))?;
+        Ok(id)
+    }
+
     /// The certificate, DER. Safe to show or send.
     #[must_use]
     pub fn cert_der(&self) -> &[u8] {
@@ -142,6 +203,31 @@ impl PeerPolicy for AllowList {
 #[allow(deprecated)]
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(ring::default_provider())
+}
+
+/// 32 random bytes from the TLS provider's generator.
+///
+/// # Errors
+/// [`TlsError`] if the system generator fails.
+pub fn random32() -> Result<[u8; 32], TlsError> {
+    let mut out = [0u8; 32];
+    provider()
+        .secure_random
+        .fill(&mut out)
+        .map_err(|_| TlsError("no random numbers".into()))?;
+    Ok(out)
+}
+
+/// Key material both ends of `conn` derive identically and no one else can
+/// (RFC 8446 section 7.5): binds the pairing code to this TLS session.
+///
+/// # Errors
+/// [`TlsError`] if the handshake is not finished.
+pub fn exporter(conn: &quinn::Connection, label: &[u8]) -> Result<[u8; 32], TlsError> {
+    let mut out = [0u8; 32];
+    conn.export_keying_material(&mut out, label, &[])
+        .map_err(|_| TlsError("exporter unavailable".into()))?;
+    Ok(out)
 }
 
 /// Verifies the peer's certificate by pinning, and its handshake signature
@@ -318,6 +404,32 @@ pub fn peer_fingerprint(conn: &quinn::Connection) -> Option<Fingerprint> {
     certs.first().map(|c| fingerprint_of(c.as_ref()))
 }
 
+#[cfg(unix)]
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    // The file lives in the user's profile, which Windows already restricts
+    // to the user; `create_new` refuses to replace an identity that exists.
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
 /// Lower-case hex of a fingerprint (for logs and the pairing screen).
 #[must_use]
 pub fn hex(bytes: &[u8]) -> String {
@@ -338,6 +450,33 @@ mod tests {
         let b = Identity::from_der(a.cert_der().to_vec(), a.key_der().to_vec());
         assert_eq!(a.fingerprint(), b.fingerprint());
         assert_ne!(a.fingerprint(), Identity::generate().unwrap().fingerprint());
+    }
+
+    #[test]
+    fn identity_file_round_trips_and_damage_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("hop-id-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("identity.bin");
+        let _ = std::fs::remove_file(&path);
+        let a = Identity::load_or_create(&path).unwrap();
+        let b = Identity::load_or_create(&path).unwrap();
+        assert_eq!(a.fingerprint(), b.fingerprint(), "loaded, not regenerated");
+        let good = std::fs::read(&path).unwrap();
+        for i in 0..good.len() {
+            let mut bad = good.clone();
+            bad[i] ^= 1;
+            assert!(Identity::from_file_bytes(&bad).is_err(), "flip at {i}");
+        }
+        std::fs::write(&path, &good[..good.len() - 3]).unwrap();
+        assert!(
+            Identity::load_or_create(&path).is_err(),
+            "never silently replaced"
+        );
+        // A certificate that does not belong to the key is refused.
+        let other = Identity::generate().unwrap();
+        let mixed = Identity::from_der(a.cert_der().to_vec(), other.key_der().to_vec());
+        assert!(Identity::from_file_bytes(&mixed.to_file_bytes()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

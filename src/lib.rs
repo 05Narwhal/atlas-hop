@@ -6,8 +6,10 @@
 //! The parts that read bytes from the network and so must survive hostile
 //! input: the wire [`frame`]s, the transfer [`manifest`], the [`path`] rules and
 //! the resume [`journal`]. On them stand the engine ([`send`], [`recv`],
-//! [`net`], [`tls`], and the blocking [`node::Node`]). Discovery and pairing
-//! are not here yet (see `DESIGN.md`).
+//! [`net`], [`tls`], and the blocking [`node::Node`]). Discovery ([`discover`]),
+//! pairing ([`pair`]), trust ([`trust`]) and the listener that enforces them
+//! ([`service::Service`]) sit on top.
+//! See `DESIGN.md`.
 //!
 //! ```
 //! use atlas_hop::manifest::{Entry, ManifestBuilder};
@@ -40,6 +42,7 @@
     )
 )]
 
+pub mod discover;
 pub mod error;
 pub mod frame;
 pub mod fsx;
@@ -48,12 +51,15 @@ pub mod manifest;
 pub mod names;
 pub mod net;
 pub mod node;
+pub mod pair;
 pub mod path;
 pub mod plan;
 pub mod recv;
 pub mod send;
+pub mod service;
 pub mod session;
 pub mod tls;
+pub mod trust;
 
 pub use error::Error;
 

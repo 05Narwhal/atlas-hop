@@ -117,10 +117,25 @@ fn streams() -> Vec<(&'static str, Vec<u8>)> {
     ] {
         f.encode(&mut resume).unwrap();
     }
+    let mut pairing = Vec::new();
+    for f in [
+        Frame::PairCommit {
+            version: 1,
+            name: "Kitchen PC",
+            fingerprint: [3; 32],
+            commit: [4; 32],
+        },
+        Frame::PairReveal { nonce: [5; 32] },
+        Frame::PairDone { accept: true },
+        Frame::PairDone { accept: false },
+    ] {
+        f.encode(&mut pairing).unwrap();
+    }
     vec![
         ("session", whole),
         ("manifest", manifest_only),
         ("resume", resume),
+        ("pairing", pairing),
     ]
 }
 

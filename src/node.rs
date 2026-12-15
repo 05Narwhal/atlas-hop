@@ -37,6 +37,20 @@ pub struct Transfer<T> {
 }
 
 impl<T> Transfer<T> {
+    pub(crate) fn new(
+        progress: Arc<Progress>,
+        cancel: CancelToken,
+        task: JoinHandle<Result<T, HopError>>,
+        handle: tokio::runtime::Handle,
+    ) -> Self {
+        Self {
+            progress,
+            cancel,
+            task,
+            handle,
+        }
+    }
+
     /// Live counters.
     #[must_use]
     pub fn progress(&self) -> &Arc<Progress> {

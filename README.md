@@ -4,7 +4,7 @@
 
 Hop moves files and folders of any size over the local network: QUIC transport, pinned device certificates, chunk hashes, and a journal so any interruption resumes from the last verified chunk. The design is in [`DESIGN.md`](DESIGN.md).
 
-**Status: 26.2.0-a is pre-release.** The wire parsers and the transfer engine are here: send and receive over QUIC with pinned mutual TLS, per-chunk hashing, and resume from a journal after any interruption. Discovery (mDNS), pairing and the trusted-device list follow (a later release); until then the policy that admits a peer is yours (`tls::PeerPolicy`).
+**Status: 26.2.0-a is pre-release.** The wire parsers and the transfer engine are here: send and receive over QUIC with pinned mutual TLS, per-chunk hashing, and resume from a journal after any interruption. Discovery (mDNS announce and browse), pairing by a 6-digit code (commit-reveal over the TLS exporter, both users confirm), the trusted-device list, the visibility setting and per-offer consent are here too, behind `service::Service`: an unpaired device can do nothing but pair.
 
 ## What is here
 
@@ -31,7 +31,7 @@ assert!(manifest.check_target(TargetPolicy::WINDOWS).is_empty());
 - **Network bytes are hostile.** Every length, count and index is validated before use. Errors are returned, never a panic, an unchecked index or an unbounded loop. Clippy's `indexing_slicing`, `arithmetic_side_effects`, `unwrap_used`, `expect_used` and `panic` lints are denied for the library.
 - **Fuzzed.** `cargo-fuzz` targets in `fuzz/` feed frame streams to the parsers and the manifest builder (`frames`) and arbitrary bytes to the resume journal parser (`journal`).
 - **Pinned, mutual TLS 1.3** (Ed25519 certificates, ALPN `hop/1`); the handshake signature is verified, the peer's certificate fingerprint is checked by your `PeerPolicy`.
-- **Not yet:** discovery and pairing, sparse-aware transfer, symbolic links, permissions and extended attributes, internet reach.
+- **Not yet:** sparse-aware transfer, symbolic links, permissions and extended attributes, internet reach.
 
 ## Install
 

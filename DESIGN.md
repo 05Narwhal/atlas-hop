@@ -1,13 +1,13 @@
-# atlas-hop design (H0 note 2026-12-15, H1 update 2026-12-15)
+# atlas-hop design (H0 note 2026-12-15, H1 and H2 updates 2026-12-15)
 
-Hop moves files between two copies of Disk Atlas, on any platform, over the same network first. The goals, from Julian: as fast as the link allows, resumes after any interruption, encrypted, any size. H0 built the wire frames, the manifest and the name rules (everything that reads hostile bytes). H1 built the transfer engine, the resume journal and pinned TLS (this note's "Transfer engine" section). Discovery, pairing and trust (H2) and the app (H3) build on it. This note refines the plan's design points in four places, listed under "Refinements"; nothing in the plan is reversed.
+Hop moves files between two copies of Disk Atlas, on any platform, over the same network first. The goals, from Julian: as fast as the link allows, resumes after any interruption, encrypted, any size. H0 built the wire frames, the manifest and the name rules (everything that reads hostile bytes). H1 built the transfer engine, the resume journal and pinned TLS (this note's "Transfer engine" section). H2 built discovery, pairing, trust and the listener ("Pairing, trust and the listener" below). The app (H3) builds on it. This note refines the plan's design points in four places, listed under "Refinements"; nothing in the plan is reversed.
 
 ## Layers
 
 ```
-discovery   mDNS announce and browse                       (H2)
+discovery   mDNS announce and browse                       (H2, `discover`)
 transport   QUIC, one connection, many streams, pinned certificates   (H1)
-pairing     commit-reveal short code over the TLS exporter  (H2)
+pairing     commit-reveal short code over the TLS exporter  (H2, `pair`, `trust`, `service`)
 session     Hello, manifest pages, Reply, chunks, FileDone  (frames: this crate, H0)
 journal     per-file verified-chunk record, resume          (H1)
 ```
@@ -23,16 +23,16 @@ journal     per-file verified-chunk record, resume          (H1)
 | `blake3` | 1.8.9 (1.8.7: 2026-08-20) | CC0-1.0 OR Apache-2.0 | Chunk, file, manifest and id hashes | Added in H1. |
 | `tokio` | 1.54.2 (1.54.1: 2026-10-21) | MIT | The runtime quinn runs on | Added in H1; `rt-multi-thread`, `sync`, `time`, `net`, `io-util`, `macros`. The engine owns its runtime (`node::Node`), so the app's API stays blocking. |
 | `bytes` | 1.12.2 (2026-11-17) | MIT | Zero-copy hand-off of chunk frames to QUIC | Added in H1 (already a dependency of quinn). |
-| `mdns-sd` | 0.23.0 | Apache-2.0 OR MIT | mDNS announce and browse | H2. |
+| `mdns-sd` | 0.23.0 (2026-12-14) | Apache-2.0 OR MIT | mDNS announce and browse | Added in H2 (release date checked on the crates.io API 2026-12-15). Default features off (no async, no logging). |
 | `atlas-casefold` | 26.1.1-a | MIT OR Apache-2.0 | Fold names for collision detection | **Used in H0** (the only dependency of this crate today). |
 
-Release dates are from the crates.io API on 2026-12-15 (H1). `mdns-sd` is still to be checked by H2.
+Release dates are from the crates.io API on 2026-12-15.
 
 ## Refinements to the plan
 
 1. **Chunk hashes do not go in the manifest.** The plan's "manifest with a BLAKE3 hash per 4 MiB chunk" would make the sender read and hash every byte before the first byte is sent: the data is read twice and the transfer starts late (rule 11). Instead the manifest has paths, sizes and times only, and **each chunk frame carries its own BLAKE3 hash** (the sender hashes a chunk as it reads it, once). A file ends with a `FileDone` frame holding the **file hash: BLAKE3 over the chunk hashes in chunk order**, with the key-derivation context `"atlas-hop 2026-12 file hash v1"` (a zero-chunk file hashes the empty string under that context). Chunks can arrive out of order on parallel streams; the file hash is only computed once all are in. The chunk count is never transmitted: it is `ceil(size / 4 MiB)` from the size, so it cannot disagree with the size.
 2. **The manifest is paged.** 50,000 files would not fit one frame. A page frame holds at most 8,192 entries and 1 MiB; an end frame carries the totals (entries, files, bytes) and the receiver refuses a mismatch. The sender may start sending chunks for the pages the receiver has already accepted only after `Reply(Accept)`; the receiver replies after `ManifestEnd` and the user's consent.
-3. **Pairing is a commit-reveal short code, not a bare exporter digest.** The plan derives the 6 digits from the TLS exporter so a man in the middle changes it. That is **grindable**: 6 digits are 20 bits, and a man in the middle who relays two TLS sessions chooses its own randoms and key shares for one of them and can retry about a million times in seconds until the two codes match. The fix is the commit-reveal used by ZRTP: each side sends `commit = BLAKE3(nonce)` before it sees the other's nonce, then reveals the nonce; the code is `u64(BLAKE3-derive("atlas-hop pairing v1", exporter ‖ nonce_low ‖ nonce_high ‖ fp_low ‖ fp_high)[..8]) mod 10^6`, where *low* and *high* order the two sides by sorted fingerprint, so both compute the same digits. The attacker must commit before it knows the victim's nonce, so each attempt succeeds with probability 2^-20 and a mismatch ends the pairing. Three failed pairings from one address lock pairing for 60 seconds. The TLS exporter label is `"EXPORTER-atlas-hop-pairing-v1"` (RFC 5705 / RFC 8446 section 7.5), 32 bytes, empty context. Pairing frames (`PairCommit`, `PairReveal`) are added in H2 in the reserved type range 16 to 31. **H2 is a commit-time advisor unit (crypto): the advisor reviews this construction.**
+3. **Pairing is a commit-reveal short code, not a bare exporter digest.** The plan derives the 6 digits from the TLS exporter so a man in the middle changes it. That is **grindable**: 6 digits are 20 bits, and a man in the middle who relays two TLS sessions chooses its own randoms and key shares for one of them and can retry about a million times in seconds until the two codes match. The fix is the commit-reveal used by ZRTP: each side sends `commit = BLAKE3(nonce)` before it sees the other's nonce, then reveals the nonce; the code is `u64(BLAKE3-derive("atlas-hop pairing v1", exporter ‖ nonce_low ‖ nonce_high ‖ fp_low ‖ fp_high)[..8]) mod 10^6`, where *low* and *high* order the two sides by sorted fingerprint, so both compute the same digits. The attacker must commit before it knows the victim's nonce, so each attempt succeeds with probability 2^-20 and a mismatch ends the pairing. The lock is **global, not per address** (H2 refinement 5 below). The TLS exporter label is `"EXPORTER-atlas-hop-pairing-v1"` (RFC 5705 / RFC 8446 section 7.5), 32 bytes, empty context. Pairing frames are in the reserved type range 16 to 31 (built in H2, see below).
 4. **Names a receiver cannot hold are classified, not rejected** (see "Names" below): a Linux sender legitimately has `CON`, or both `a` and `A`.
 
 ## Identity and certificates
@@ -102,15 +102,31 @@ The receiver's policy comes from the volume it writes to (the engine's capabilit
 
 **API.** `node::Node` (blocking, owns a runtime and an endpoint: `send(addr, roots)` and `accept(ReceiveOptions)` return a `Transfer` with `progress()`, `cancel()`, `is_finished()` and `wait()`; never call `wait` on the UI thread). The async core is `send::send`, `recv::receive` over any `quinn::Connection`, `net::endpoint` and `tls`.
 
-## Discovery (H2)
+## Pairing, trust and the listener (built in H2)
 
-mDNS service `_hop._udp.local.`, instance name 8 random hex characters (the device name is not in the instance name). TXT: `v=1` (protocol), `n=<device name, UTF-8, at most 64 bytes>`, `fp=<first 16 bytes of the fingerprint, hex>`. The port is in SRV. The visibility setting (off, trusted only, everyone on this network) decides whether to announce and whether to answer pairing requests; browsing does not need to be on. The Windows firewall rule for the QUIC port is added by the installer and `tools/y5/hop-firewall.ps1` through the admin runner.
+**Frames.** `PairCommit` (16: version u16, name, fingerprint 32, commit 32; cap 131), `PairReveal` (17: nonce 32) and `PairDone` (18: verdict 0 or 1). `PairDone` is an H2 addition: without a final verdict from each user one side could store trust after the other side's user said no.
+
+**The exchange** (`pair`): the initiator connects accepting any certificate (the code authenticates it), sends `PairCommit`. The responder asks its user first ("X wants to pair": `PairUi::request`) and answers with its own `PairCommit` only if the user agrees; a device nobody wants costs the user one refusal. Each side then sends `PairReveal` only **after** the other's commitment is in (the order is structural: `finish` runs after both commitments are known), and checks `commit = BLAKE3-derive("atlas-hop 2026-12 pairing commit v1", fingerprint ‖ exporter ‖ nonce)`. The commitment binds the committer's fingerprint and this TLS session; a peer commit that is not from the authenticated certificate, is our own fingerprint, or equals our own commitment, is refused. The six digits come from `BLAKE3-derive("atlas-hop 2026-12 pairing code v1", exporter ‖ nonce_lo ‖ nonce_hi ‖ fp_lo ‖ fp_hi)` (sides ordered by fingerprint), first 8 bytes little-endian, mod 10^6. Both users see the code (`PairUi::confirm`), each sends `PairDone`, and **trust is stored only when both said yes**. A man in the middle holds two TLS sessions, so the exporters and the fingerprints differ and the two codes are independent 20-bit values it must make equal before seeing either nonce (it has to commit first): one attempt in 2^20, and a failed attempt is visible on two screens.
+
+**Refinements made in H2 (advisor-reviewed):**
+5. *The failure lock is global, not per address.* A man in the middle could keep one session with A and open many background sessions to B, each with a fresh random code, aborting each before the reveal until B's code equals A's; addresses on a LAN are free, so a per-address limit does nothing. What stops it: (a) B's user is asked *before* any commitment is sent, so every background session is a visible prompt; (b) one pairing at a time; (c) any pairing that does not succeed counts as a failure, and three failures in 60 seconds lock pairing for the rest of the minute, whatever address they came from.
+6. *"Off" refuses everything incoming*, trusted devices included (AirDrop's meaning of receiving off). Sending to a trusted device still works. *Trusted only* announces no name (only a version and 16 bytes of the fingerprint), admits only trusted fingerprints in the TLS handshake, and answers no pairing. *Everyone* announces the name, admits any certificate to the handshake, and lets an unpaired device do one thing: pair.
+7. *Per-connection pins on outgoing connections.* The old endpoint used one policy both ways. Now the listener's policy is the trust store with the visibility (`TrustStore: PeerPolicy`), and each outgoing connection builds its own client config: `Expect::Device(fingerprint)` for a trusted device (an impostor at that address fails the handshake and is never offered a file), `Expect::Pairing` for a new one.
+8. *`ReceiveOptions::new` now declines every offer.* `accept_all()` is for tests; the app's receive path is the service, which asks the user.
+
+**The listener** (`service::Service`): a bounded routing stage (16 handshakes and first frames at once, 10 s for the first frame) reads the first frame of the first stream. `PairCommit` goes to the pairing responder if the visibility is *everyone*. `Hello` is accepted only from a fingerprint in the trust store, checked **before** the receive code creates a state folder, a lock or a journal; anything else closes the connection with code 3. The consent callback looks the device up again on every offer (forgotten since? decline), skips the question for "always accept" devices and otherwise asks `ServiceUi::offer`, which may answer *accept always*. Rename and forget take effect at the next handshake, and TLS session resumption is off (H1), so a forgotten device cannot get back in on an old ticket.
+
+**State files.** `trust::TrustStore` saves atomically (temporary file, `fsync`, rename; a failed save leaves memory and file unchanged) in a checksummed format (`HOPT`, version, devices); a damaged file is an error, never an empty store that then overwrites it. `tls::Identity::load_or_create` keeps the certificate and key in a checksummed file (`HOPI`), created with `create_new` (mode 0600 on Unix) so an identity is never replaced, and refuses a certificate that does not belong to its key. Both parsers are fuzz-friendly (every flipped byte is an error: tested).
+
+## Discovery (built in H2)
+
+mDNS service `_hop._udp.local.`, instance name 8 random hex characters (the device name is not in the instance name). TXT: `v=1`, `fp=<first 16 bytes of the fingerprint, hex>`, and `n=<device name>` only when the visibility is *everyone*. The port is in SRV. TXT is hostile input (`discover::parse_txt`: version must be 1, `fp` exactly 32 hex digits, `n` a valid name; anything else is ignored), the table holds at most 256 devices, addresses that cannot be dialled (unspecified, multicast, broadcast, IPv6 link-local) are dropped, and the announcement is only a hint: a trusted device is shown under the name in the trust store and every connection is pinned to the whole stored fingerprint. A device that announces no name and is not trusted is not listed. The Windows firewall rule for the app (inbound UDP, Private and Domain profiles, per program because the port is chosen by the system and mDNS needs 5353) is `tools/y5/hop-firewall.ps1` in the app repository.
 
 ## Limits that apply to everything
 
 Every length, count and index from the network is checked before use; arithmetic on them is checked; parsers return `Error` and never panic (clippy's `indexing_slicing`, `arithmetic_side_effects`, `unwrap_used`, `expect_used` and `panic` are denied for the library); there is no `unsafe`. A frame is never allocated from its claimed length before the cap check.
 
-## Open for H2 and later
+## Open
 
-- Pairing frames and the commit-reveal construction (H2, advisor review).
 - Internet reach (a later phase on the same protocol): a rendezvous and relay are out of scope for Y5.
+- A real multicast test of `discover::Discovery` across two machines (H4; the unit tests cover the pure parts and nothing here opens multicast sockets, which would raise a firewall prompt on a dev PC).
