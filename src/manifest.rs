@@ -144,7 +144,7 @@ pub fn decode_page(payload: &[u8]) -> Result<Vec<Entry>, Error> {
 const MIN_ENTRY_BYTES: usize = 1 + 8 + 8 + 2 + 1;
 
 /// Hashes the manifest as it goes by on the wire: the raw payload of every
-/// page, then the totals. Both sides compute it from the same bytes, and the
+/// page (the end totals are checked separately, against the pages). Both sides compute it from the same bytes, and the
 /// receiver names its journal after it, so a transfer resumes only against
 /// the identical manifest (same names, sizes and times).
 #[derive(Debug, Clone)]

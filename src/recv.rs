@@ -24,7 +24,9 @@ use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::JoinSet;
 
 use crate::error::Error;
-use crate::frame::{Frame, HASH_LEN, Held, MAX_RESUME_ENTRIES, MAX_RESUME_RANGES, ReplyCode, ResumeEntry};
+use crate::frame::{
+    Frame, HASH_LEN, Held, MAX_RESUME_ENTRIES, MAX_RESUME_RANGES, ReplyCode, ResumeEntry,
+};
 use crate::fsx::{read_exact_at, write_all_at};
 use crate::journal::{Journal, JournalWriter, MAX_JOURNAL_BYTES, Record};
 use crate::manifest::{EntryKind, Manifest, ManifestBuilder, ManifestHasher};
@@ -169,7 +171,9 @@ impl Shared {
     }
 
     fn final_path(&self, file: u32) -> Option<PathBuf> {
-        let at = self.manifest.file_entry_index(usize::try_from(file).ok()?)?;
+        let at = self
+            .manifest
+            .file_entry_index(usize::try_from(file).ok()?)?;
         Some(join_rel(&self.dest, self.names.get(at)?))
     }
 
@@ -179,6 +183,16 @@ impl Shared {
             .lock()
             .map_err(|_| HopError::Connection("journal lock poisoned".into()))?;
         j.push(rec)?;
+        Ok(())
+    }
+
+    /// As [`Shared::journal`], written out at once.
+    fn journal_now(&self, rec: &Record) -> Result<(), HopError> {
+        let mut j = self
+            .journal
+            .lock()
+            .map_err(|_| HopError::Connection("journal lock poisoned".into()))?;
+        j.push_now(rec)?;
         Ok(())
     }
 
@@ -199,7 +213,13 @@ impl Shared {
 
     /// Hashes and writes one chunk (blocking). Finishes the file when this
     /// was the last piece.
-    fn store_chunk(&self, file: u32, index: u64, data: &[u8], claimed: [u8; HASH_LEN]) -> Result<(), HopError> {
+    fn store_chunk(
+        &self,
+        file: u32,
+        index: u64,
+        data: &[u8],
+        claimed: [u8; HASH_LEN],
+    ) -> Result<(), HopError> {
         let hash = *blake3::hash(data).as_bytes();
         if hash != claimed {
             return Err(HopError::BadChunk);
@@ -242,7 +262,7 @@ impl Shared {
                 }
                 st.received = st.received.saturating_add(1);
                 if chunks > 1 {
-                    self.journal(&Record::Chunk { file, index, hash })?;
+                    self.journal_now(&Record::Chunk { file, index, hash })?;
                     let done = self
                         .since_sync
                         .fetch_add(data.len() as u64, Ordering::Relaxed);
@@ -290,7 +310,12 @@ impl Shared {
                 return Ok(());
             }
             st.finished = true;
-            (st.part.take(), std::mem::take(&mut st.hashes), st.done_hash, st.chunks)
+            (
+                st.part.take(),
+                std::mem::take(&mut st.hashes),
+                st.done_hash,
+                st.chunks,
+            )
         };
         let part = match part {
             Some(p) => p,
@@ -337,11 +362,65 @@ impl Shared {
     }
 }
 
-fn time_from_ms(ms: i64) -> SystemTime {
-    match u64::try_from(ms) {
-        Ok(p) => UNIX_EPOCH + Duration::from_millis(p),
-        Err(_) => UNIX_EPOCH,
+/// A modification time from the wire; a time that does not fit a `SystemTime`
+/// (the sender controls it) becomes the epoch instead of a panic.
+/// The exclusive lock on a transfer's state; the lock file goes with it.
+struct StateLock {
+    _file: File,
+    path: PathBuf,
+}
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
+}
+
+/// What `receive` needs to clean up after however the session ended.
+#[derive(Default)]
+struct Slots {
+    dir: Mutex<Option<PathBuf>>,
+    shared: Mutex<Option<Arc<Shared>>>,
+}
+
+/// Waits until no chunk or file is being written: every blocking job holds a
+/// permit, so holding all of them means none is running.
+async fn quiesce(shared: &Shared) {
+    let all = u32::try_from(IN_FLIGHT_CHUNKS).unwrap_or(u32::MAX);
+    let _ = tokio::time::timeout(Duration::from_secs(60), shared.sem.acquire_many(all)).await;
+}
+
+/// Runs `work` on a blocking thread, holding `permit` until it is done. Its
+/// error, or a panic in it, reaches `err_tx`: nothing is ever lost on a
+/// detached thread, so the session fails instead of hanging.
+fn run_blocking(
+    shared: &Arc<Shared>,
+    err_tx: &mpsc::UnboundedSender<HopError>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    work: impl FnOnce(&Shared) -> Result<(), HopError> + Send + 'static,
+) {
+    let s = shared.clone();
+    let tx = err_tx.clone();
+    let handle = tokio::task::spawn_blocking(move || {
+        let result = work(&s);
+        drop(permit);
+        if let Err(e) = result {
+            let _ = tx.send(e);
+        }
+    });
+    let tx = err_tx.clone();
+    tokio::spawn(async move {
+        if let Err(e) = handle.await {
+            let _ = tx.send(HopError::Connection(format!("worker failed: {e}")));
+        }
+    });
+}
+
+fn time_from_ms(ms: i64) -> SystemTime {
+    u64::try_from(ms)
+        .ok()
+        .and_then(|p| UNIX_EPOCH.checked_add(Duration::from_millis(p)))
+        .unwrap_or(UNIX_EPOCH)
 }
 
 fn ms_of(t: SystemTime) -> i64 {
@@ -374,7 +453,9 @@ fn read_journal(state_dir: &Path, manifest: &Manifest, id: &[u8; HASH_LEN]) -> R
     let path = state_dir.join("journal");
     let mut bytes = Vec::new();
     let read = File::open(&path).and_then(|f| {
-        let limit = u64::try_from(MAX_JOURNAL_BYTES).unwrap_or(u64::MAX).saturating_add(1);
+        let limit = u64::try_from(MAX_JOURNAL_BYTES)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
         f.take(limit).read_to_end(&mut bytes)
     });
     let journal = read
@@ -386,7 +467,11 @@ fn read_journal(state_dir: &Path, manifest: &Manifest, id: &[u8; HASH_LEN]) -> R
 
 /// Re-reads chunks the journal claims from the part file; keeps those whose
 /// hash still matches (power loss can leave a claimed chunk unwritten).
-fn recheck_part(shared: &Shared, file: u32, claims: &std::collections::HashMap<u64, [u8; HASH_LEN]>) {
+fn recheck_part(
+    shared: &Shared,
+    file: u32,
+    claims: &std::collections::HashMap<u64, [u8; HASH_LEN]>,
+) {
     let Some(entry) = shared.manifest.file(file) else {
         return;
     };
@@ -455,7 +540,10 @@ fn finished_file_ok(shared: &Shared, file: u32, claimed: &[u8; HASH_LEN], full: 
     if !full {
         // Quick: the size, and the modification time that was set on finishing.
         return entry.mtime_ms == 0
-            || meta.modified().map(ms_of).is_ok_and(|m| (m - entry.mtime_ms).abs() <= 2);
+            || meta
+                .modified()
+                .map(ms_of)
+                .is_ok_and(|m| m.abs_diff(entry.mtime_ms) <= 2);
     }
     let Ok(f) = File::open(&path) else {
         return false;
@@ -491,12 +579,18 @@ pub async fn receive(
     progress: Arc<Progress>,
     cancel: CancelToken,
 ) -> Result<ReceiveOutcome, HopError> {
-    let state_dir: Arc<Mutex<Option<PathBuf>>> = Arc::default();
+    let slots: Arc<Slots> = Arc::default();
     let result = tokio::select! {
-        r = receive_inner(conn, opts, progress, state_dir.clone()) => r,
+        r = receive_inner(conn, opts, progress, slots.clone()) => r,
         () = cancel.cancelled() => Err(HopError::Cancelled),
     };
-    let dir = state_dir.lock().ok().and_then(|d| d.clone());
+    let dir = slots.dir.lock().ok().and_then(|d| d.clone());
+    // Whatever way the session ended, no blocking write of it may still be
+    // running when the caller sees the result.
+    let shared = slots.shared.lock().ok().and_then(|s| s.clone());
+    if let Some(sh) = shared {
+        quiesce(&sh).await;
+    }
     match &result {
         Ok(_) => conn.close(CLOSE_DONE.into(), b"done"),
         Err(HopError::Cancelled) => {
@@ -520,19 +614,29 @@ async fn receive_inner(
     conn: &quinn::Connection,
     opts: &ReceiveOptions,
     progress: Arc<Progress>,
-    state_dir_out: Arc<Mutex<Option<PathBuf>>>,
+    slots: Arc<Slots>,
 ) -> Result<ReceiveOutcome, HopError> {
-    let sender_fp = crate::tls::peer_fingerprint(conn).unwrap_or([0; HASH_LEN]);
+    let sender_fp = crate::tls::peer_fingerprint(conn)
+        .ok_or_else(|| HopError::Connection("the peer presented no certificate".into()))?;
     let (mut tx, rx) = conn.accept_bi().await?;
     let mut reader = FrameReader::new(rx);
 
     // Hello, then the manifest pages, hashed as they arrive.
     let h = reader.next().await?.ok_or(Error::Truncated)?;
-    let Frame::Hello { version, name, .. } = Frame::decode_payload(h.kind, &reader.buf)? else {
+    let Frame::Hello {
+        version,
+        name,
+        fingerprint,
+    } = Frame::decode_payload(h.kind, &reader.buf)?
+    else {
         return Err(Error::Invalid("expected hello").into());
     };
     if version != PROTOCOL_VERSION {
         return Err(HopError::Version(version));
+    }
+    // The hello names the certificate the peer must have presented.
+    if fingerprint != sender_fp {
+        return Err(Error::Invalid("hello fingerprint").into());
     }
     let sender_name = name.to_owned();
     write_frame(
@@ -572,13 +676,50 @@ async fn receive_inner(
     id_hasher.update(&hasher.finish());
     id_hasher.update(&sender_fp);
     let id = *id_hasher.finalize().as_bytes();
-    let state_dir = opts.dest.join(format!(".hop-{}", hex(id.get(..8).unwrap_or(&[]))));
-    if let Ok(mut slot) = state_dir_out.lock() {
-        *slot = Some(state_dir.clone());
-    }
+    let state_dir = opts
+        .dest
+        .join(format!(".hop-{}", hex(id.get(..8).unwrap_or(&[]))));
     if !opts.dest.is_dir() {
         let _ = write_frame(&mut tx, &Frame::Reply(ReplyCode::Busy)).await;
-        return Err(HopError::Destination(format!("{} is not a folder", opts.dest.display())));
+        return Err(HopError::Destination(format!(
+            "{} is not a folder",
+            opts.dest.display()
+        )));
+    }
+    // One session at a time per transfer: a sender that restarts while the
+    // receiver still waits on the dead connection is told to try again, rather
+    // than two sessions sharing one journal.
+    let lock_path = opts
+        .dest
+        .join(format!(".hop-{}.lock", hex(id.get(..8).unwrap_or(&[]))));
+    let lock = {
+        let path = lock_path.clone();
+        tokio::task::spawn_blocking(move || -> std::io::Result<Option<File>> {
+            let f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(path)?;
+            match f.try_lock() {
+                Ok(()) => Ok(Some(f)),
+                Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+                Err(std::fs::TryLockError::Error(e)) => Err(e),
+            }
+        })
+        .await??
+    };
+    let Some(lock) = lock else {
+        write_frame(&mut tx, &Frame::Reply(ReplyCode::Busy)).await?;
+        let _ = tx.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(2), tx.stopped()).await;
+        return Err(HopError::Busy);
+    };
+    let _lock = StateLock {
+        _file: lock,
+        path: lock_path.clone(),
+    };
+    if let Ok(mut slot) = slots.dir.lock() {
+        *slot = Some(state_dir.clone());
     }
     let recovered = {
         let (sd, m) = (state_dir.clone(), manifest.clone());
@@ -688,7 +829,14 @@ async fn receive_inner(
         }
         if resumed && let Some(j) = recovered.journal.as_ref() {
             for (&file, hash) in &j.complete {
-                if finished_file_ok(&shared, file, hash, verify) {
+                // A one-chunk file is not synced before its record is written
+                // (50,000 syncs would cost more than the files), so its bytes
+                // are checked by hash; larger files were synced first.
+                let small = shared
+                    .manifest
+                    .file(file)
+                    .is_some_and(|e| chunk_count(e.size) <= 1);
+                if finished_file_ok(&shared, file, hash, verify || small) {
                     if let Ok(mut st) = shared.state(file) {
                         st.finished = true;
                         let size = st.size;
@@ -716,6 +864,9 @@ async fn receive_inner(
     })
     .await??;
     let shared = prep;
+    if let Ok(mut slot) = slots.shared.lock() {
+        *slot = Some(shared.clone());
+    }
 
     // Tell the sender what is already here.
     let mut resumed_bytes = 0u64;
@@ -753,8 +904,8 @@ async fn receive_inner(
             }
             for &(s, l) in &ranges {
                 for c in s..s.saturating_add(l) {
-                    resumed_bytes = resumed_bytes
-                        .saturating_add(u64::from(chunk_len(st.size, c).unwrap_or(0)));
+                    resumed_bytes =
+                        resumed_bytes.saturating_add(u64::from(chunk_len(st.size, c).unwrap_or(0)));
                 }
             }
             let cost = ranges.len().saturating_mul(16).saturating_add(9);
@@ -788,16 +939,23 @@ async fn receive_inner(
     let (err_tx, mut err_rx) = mpsc::unbounded_channel::<HopError>();
     let mut tasks: JoinSet<Result<(), HopError>> = JoinSet::new();
     {
-        let shared = shared.clone();
+        let (shared, err_tx, conn) = (shared.clone(), err_tx.clone(), conn.clone());
         tasks.spawn(async move {
             loop {
                 let Some(h) = reader.next().await? else {
-                    return Err(HopError::Connection("control stream ended".into()));
+                    return Err(crate::session::stream_ended(&conn).await);
                 };
                 match Frame::decode_payload(h.kind, &reader.buf)? {
                     Frame::FileDone { file, hash } => {
-                        let s = shared.clone();
-                        tokio::task::spawn_blocking(move || s.file_done(file, hash)).await??;
+                        // Finishing a file (hash, rename) runs beside the next
+                        // frames, not before them.
+                        let permit = shared
+                            .sem
+                            .clone()
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| HopError::Connection("closed".into()))?;
+                        run_blocking(&shared, &err_tx, permit, move |s| s.file_done(file, hash));
                     }
                     Frame::Cancel(_) => return Err(HopError::PeerCancelled),
                     _ => return Err(Error::Invalid("unexpected frame").into()),
@@ -808,26 +966,29 @@ async fn receive_inner(
     {
         let (shared, conn, err_tx) = (shared.clone(), conn.clone(), err_tx.clone());
         tasks.spawn(async move {
+            // The stream readers belong to this task: aborting it stops them.
+            let mut streams: JoinSet<Result<(), HopError>> = JoinSet::new();
             loop {
-                let stream = conn.accept_uni().await?;
-                let (shared, err_tx) = (shared.clone(), err_tx.clone());
-                tokio::spawn(async move {
-                    if let Err(e) = read_chunks(shared, stream, err_tx.clone()).await {
-                        let _ = err_tx.send(e);
+                tokio::select! {
+                    stream = conn.accept_uni() => {
+                        let (shared, err_tx) = (shared.clone(), err_tx.clone());
+                        streams.spawn(read_chunks(shared, stream?, err_tx));
                     }
-                });
+                    Some(done) = streams.join_next() => done??,
+                }
             }
         });
     }
     drop(err_tx);
+    let mut failure = None;
     if shared.remaining.load(Ordering::SeqCst) > 0 {
         loop {
             tokio::select! {
                 () = shared.done.notified() => break,
-                Some(e) = err_rx.recv() => { tasks.abort_all(); return Err(e); }
+                Some(e) = err_rx.recv() => { failure = Some(e); break; }
                 joined = tasks.join_next() => match joined {
-                    Some(Ok(Err(e))) => { tasks.abort_all(); return Err(e); }
-                    Some(Err(e)) => { tasks.abort_all(); return Err(e.into()); }
+                    Some(Ok(Err(e))) => { failure = Some(e); break; }
+                    Some(Err(e)) => { failure = Some(e.into()); break; }
                     _ => {}
                 },
             }
@@ -836,7 +997,17 @@ async fn receive_inner(
             }
         }
     }
+    // Stop the readers, then wait until no blocking write is still running:
+    // nothing of this session may touch the state folder after we return.
     tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    quiesce(&shared).await;
+    if let Some(e) = failure {
+        if let Ok(mut j) = shared.journal.lock() {
+            let _ = j.sync();
+        }
+        return Err(e);
+    }
     if let Ok(mut j) = shared.journal.lock() {
         let _ = j.sync();
     }
@@ -848,7 +1019,8 @@ async fn receive_inner(
         },
     )
     .await?;
-    tx.finish().map_err(|e| HopError::Connection(e.to_string()))?;
+    tx.finish()
+        .map_err(|e| HopError::Connection(e.to_string()))?;
     // Let the sender read the confirmation before the connection closes.
     let _ = tokio::time::timeout(Duration::from_secs(5), tx.stopped()).await;
     discard_state(&state_dir);
@@ -862,7 +1034,7 @@ async fn receive_inner(
 
 /// Reads chunk frames from one unidirectional stream until it ends. The next
 /// frame is read while the previous chunk is hashed and written; the permit
-/// count bounds how many are in flight.
+/// count bounds how many are in flight over all streams.
 async fn read_chunks(
     shared: Arc<Shared>,
     stream: quinn::RecvStream,
@@ -889,20 +1061,31 @@ async fn read_chunks(
                 hash,
             } => {
                 shared.manifest.check_chunk(file, index, data.len())?;
-                (file, index, 12..12 + data.len(), hash)
+                let end = CHUNK_HEAD.checked_add(data.len()).ok_or(Error::Truncated)?;
+                (file, index, CHUNK_HEAD..end, hash)
             }
             _ => return Err(Error::Invalid("expected chunk").into()),
         };
-        let (s, err_tx) = (shared.clone(), err_tx.clone());
-        tokio::task::spawn_blocking(move || {
-            let result = buf
-                .get(data_range)
-                .ok_or_else(|| HopError::from(Error::Truncated))
-                .and_then(|data| s.store_chunk(file, index, data, hash));
-            drop(permit);
-            if let Err(e) = result {
-                let _ = err_tx.send(e);
-            }
+        run_blocking(&shared, &err_tx, permit, move |s| {
+            let data = buf.get(data_range).ok_or(Error::Truncated)?;
+            s.store_chunk(file, index, data, hash)
         });
+    }
+}
+
+/// Bytes before the data in a chunk frame payload: file number and index.
+const CHUNK_HEAD: usize = 12;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hostile_modification_times_do_not_panic() {
+        for ms in [i64::MAX, i64::MIN, 0, -1, 1 << 62] {
+            let _ = time_from_ms(ms);
+        }
+        assert_eq!(time_from_ms(i64::MIN), UNIX_EPOCH);
+        assert_eq!(time_from_ms(1500), UNIX_EPOCH + Duration::from_millis(1500));
     }
 }

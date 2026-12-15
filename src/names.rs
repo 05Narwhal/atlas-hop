@@ -95,7 +95,13 @@ pub fn plan_names(manifest: &Manifest, policy: TargetPolicy, dest: &Path) -> Vec
             }
         }
     }
-    let key = |p: &str| if policy.fold_names { fold_str(p) } else { p.to_owned() };
+    let key = |p: &str| {
+        if policy.fold_names {
+            fold_str(p)
+        } else {
+            p.to_owned()
+        }
+    };
     let mut taken: HashSet<String> = HashSet::new();
     let mut out = Vec::with_capacity(manifest.entries().len());
     for (i, e) in manifest.entries().iter().enumerate() {
@@ -176,7 +182,11 @@ fn avoid_existing(names: &mut [String], dest: &Path, policy: TargetPolicy) {
 }
 
 fn fold_if(s: &str, policy: TargetPolicy) -> String {
-    if policy.fold_names { fold_str(s) } else { s.to_owned() }
+    if policy.fold_names {
+        fold_str(s)
+    } else {
+        s.to_owned()
+    }
 }
 
 #[cfg(test)]
@@ -226,7 +236,10 @@ mod tests {
     fn an_existing_top_level_name_is_not_overwritten() {
         let dest = std::env::temp_dir().join(format!("atlas-hop-names-{}", std::process::id()));
         std::fs::create_dir_all(dest.join("photos")).unwrap();
-        let m = manifest(vec![Entry::dir("photos"), Entry::file("photos/a.jpg", 1, 0)]);
+        let m = manifest(vec![
+            Entry::dir("photos"),
+            Entry::file("photos/a.jpg", 1, 0),
+        ]);
         let names = plan_names(&m, TargetPolicy::LINUX, &dest);
         assert_eq!(names, vec!["photos (2)", "photos (2)/a.jpg"]);
         std::fs::remove_dir_all(&dest).unwrap();

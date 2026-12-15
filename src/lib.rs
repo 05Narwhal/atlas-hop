@@ -40,12 +40,13 @@
 )]
 
 pub mod error;
-pub mod fsx;
 pub mod frame;
+pub mod fsx;
 pub mod journal;
 pub mod manifest;
 pub mod names;
 pub mod net;
+pub mod node;
 pub mod path;
 pub mod plan;
 pub mod recv;

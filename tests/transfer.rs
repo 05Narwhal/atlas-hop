@@ -29,8 +29,8 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let base = std::env::var_os("ATLAS_HOP_TEST_DIR")
-            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let base =
+            std::env::var_os("ATLAS_HOP_TEST_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
         let p = base.join(format!("atlas-hop-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
@@ -81,8 +81,17 @@ fn same_tree(a: &Path, b: &Path) {
         if pa.is_dir() {
             same_tree(&pa, &pb);
         } else {
-            assert_eq!(std::fs::metadata(&pa).unwrap().len(), std::fs::metadata(&pb).unwrap().len(), "{}", pa.display());
-            assert!(std::fs::read(&pa).unwrap() == std::fs::read(&pb).unwrap(), "content of {}", pa.display());
+            assert_eq!(
+                std::fs::metadata(&pa).unwrap().len(),
+                std::fs::metadata(&pb).unwrap().len(),
+                "{}",
+                pa.display()
+            );
+            assert!(
+                std::fs::read(&pa).unwrap() == std::fs::read(&pb).unwrap(),
+                "content of {}",
+                pa.display()
+            );
         }
     }
 }
@@ -154,14 +163,22 @@ async fn a_folder_tree_arrives_intact() {
     let plan = Arc::new(SendPlan::new(&[root.clone()]).unwrap());
     let p = pair(NetConfig::default());
     let (sent, got) = run(&p, plan, &dest).await;
-    assert!(sent.is_ok() && got.is_ok(), "sender {sent:?}, receiver {got:?}");
+    assert!(
+        sent.is_ok() && got.is_ok(),
+        "sender {sent:?}, receiver {got:?}"
+    );
     let (sent, got) = (sent.unwrap(), got.unwrap());
     assert_eq!(sent.files, 4);
     assert_eq!(got.bytes, 9_500_000 + 4 * 1024 * 1024 + 9);
     same_tree(&root, &dest.join("photos"));
     assert!(dest.join("photos/empty").is_dir());
     // The state folder is gone after a clean finish.
-    assert!(std::fs::read_dir(&dest).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(".hop-")));
+    assert!(std::fs::read_dir(&dest).unwrap().all(|e| {
+        !e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".hop-")
+    }));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -211,5 +228,587 @@ async fn declining_leaves_nothing_behind() {
     assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
 }
 
-#[allow(dead_code)]
-fn unused(_: Duration) {}
+/// Starts a session and kills the receiver once it has stored `cut_at` bytes
+/// (a crash: nothing is flushed, the connection just goes). Returns whether
+/// the transfer got to finish first.
+async fn run_and_cut(p: &Pair, plan: Arc<SendPlan>, dest: &Path, cut_at: u64) -> bool {
+    let opts_r = ReceiveOptions::new(dest, "receiver", p.r_id.fingerprint());
+    let recv_ep = p.receiver.clone();
+    let r_progress = Progress::new();
+    let rp = r_progress.clone();
+    let (conn_tx, conn_rx) = tokio::sync::oneshot::channel();
+    let incoming = tokio::spawn(async move {
+        let conn = recv_ep.accept().await.unwrap().await.unwrap();
+        let _ = conn_tx.send(conn.clone());
+        receive(&conn, &opts_r, rp, CancelToken::new()).await
+    });
+    let conn = connect(&p.sender, p.recv_addr).await.unwrap();
+    let sender = tokio::spawn({
+        let (conn, s_id) = (conn.clone(), p.s_id.fingerprint());
+        async move {
+            send(
+                &conn,
+                plan,
+                &SendOptions::new("sender", s_id),
+                Progress::new(),
+                CancelToken::new(),
+            )
+            .await
+        }
+    });
+    let rconn = conn_rx.await.unwrap();
+    let mut finished = false;
+    loop {
+        if r_progress
+            .done_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
+            >= cut_at
+        {
+            break;
+        }
+        if incoming.is_finished() {
+            finished = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    if !finished {
+        incoming.abort();
+        rconn.close(9u32.into(), b"crash");
+    }
+    let _ = sender.await;
+    // Let detached chunk tasks of the killed receiver notice and stop.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    finished
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transfer_cut_at_random_points_resumes_to_the_same_bytes() {
+    let s = Scratch::new("cut");
+    let src = s.dir("src");
+    let root = src.join("data");
+    std::fs::create_dir_all(root.join("many")).unwrap();
+    std::fs::write(root.join("big.bin"), fill(64 * 1024 * 1024 + 123, 7)).unwrap();
+    std::fs::write(root.join("mid.bin"), fill(9_000_000, 8)).unwrap();
+    for i in 0..150 {
+        std::fs::write(
+            root.join(format!("many/f{i:03}.txt")),
+            fill(1000 + i * 37, i as u64),
+        )
+        .unwrap();
+    }
+    let total = 64 * 1024 * 1024 + 123 + 9_000_000;
+    let mut resumed_any = false;
+    for (round, frac) in [0.05, 0.3, 0.55, 0.8, 0.97].into_iter().enumerate() {
+        let dest = s.dir(&format!("dest{round}"));
+        let p = pair(NetConfig::default());
+        let plan1 = Arc::new(SendPlan::new(&[root.clone()]).unwrap());
+        let finished = run_and_cut(&p, plan1.clone(), &dest, (total as f64 * frac) as u64).await;
+        // The sender is restarted: it walks the tree again, and must offer
+        // the identical manifest for the receiver's journal to match.
+        let plan2 = Arc::new(SendPlan::new(&[root.clone()]).unwrap());
+        assert_eq!(plan1.manifest_hash(), plan2.manifest_hash());
+        let (sent, got) = run(&p, plan2, &dest).await;
+        assert!(
+            sent.is_ok() && got.is_ok(),
+            "round {round}: {sent:?} / {got:?}"
+        );
+        let (sent, got) = (sent.unwrap(), got.unwrap());
+        same_tree(&root, &dest.join("data"));
+        if !finished && got.resumed_bytes > 0 {
+            resumed_any = true;
+            assert_eq!(sent.resumed_bytes, got.resumed_bytes, "round {round}");
+        }
+        eprintln!(
+            "round {round}: cut at {frac}, resumed {} of {total}",
+            got.resumed_bytes
+        );
+    }
+    assert!(resumed_any, "no round resumed anything");
+}
+
+/// A UDP relay between a sender and a receiver whose link can be cut (every
+/// packet dropped, both ways) and, optionally, made lossy.
+struct Link {
+    addr: SocketAddr,
+    cut: Arc<std::sync::atomic::AtomicBool>,
+}
+
+async fn link(to: SocketAddr, loss_percent: u64) -> Link {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::net::UdpSocket;
+    let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let back = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let addr = front.local_addr().unwrap();
+    let cut = Arc::new(AtomicBool::new(false));
+    let client: Arc<std::sync::Mutex<Option<SocketAddr>>> = Arc::default();
+    let lossy = {
+        let mut x = 0x1234_5678_u64;
+        move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % 100 < loss_percent
+        }
+    };
+    let lossy = Arc::new(std::sync::Mutex::new(lossy));
+    {
+        let (front, back, cut, client, lossy) = (
+            front.clone(),
+            back.clone(),
+            cut.clone(),
+            client.clone(),
+            lossy.clone(),
+        );
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65536];
+            while let Ok((n, from)) = front.recv_from(&mut buf).await {
+                *client.lock().unwrap() = Some(from);
+                if cut.load(Ordering::Relaxed) || (lossy.lock().unwrap())() {
+                    continue;
+                }
+                let _ = back.send_to(&buf[..n], to).await;
+            }
+        });
+    }
+    {
+        let (front, back, cut, client) = (front.clone(), back.clone(), cut.clone(), client.clone());
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65536];
+            while let Ok((n, _)) = back.recv_from(&mut buf).await {
+                let to = *client.lock().unwrap();
+                if cut.load(Ordering::Relaxed) || (lossy.lock().unwrap())() {
+                    continue;
+                }
+                if let Some(to) = to {
+                    let _ = front.send_to(&buf[..n], to).await;
+                }
+            }
+        });
+    }
+    Link { addr, cut }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_link_is_an_interruption_and_the_next_session_resumes() {
+    use std::sync::atomic::Ordering;
+    let s = Scratch::new("link");
+    let src = s.dir("src");
+    let root = src.join("data");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("big.bin"), fill(48 * 1024 * 1024 + 5, 11)).unwrap();
+    std::fs::write(root.join("note.txt"), b"x").unwrap();
+    let mut interrupted = 0;
+    for (round, frac) in [0.2, 0.6].into_iter().enumerate() {
+        let dest = s.dir(&format!("dest{round}"));
+        let cfg = NetConfig {
+            idle_timeout: Duration::from_secs(2),
+            keep_alive: Duration::from_millis(500),
+        };
+        let p = pair(cfg);
+        let relay = link(p.recv_addr, 1).await; // one percent loss all along
+        let r_progress = Progress::new();
+        let (opts_r, recv_ep, rp) = (
+            ReceiveOptions::new(&dest, "receiver", p.r_id.fingerprint()),
+            p.receiver.clone(),
+            r_progress.clone(),
+        );
+        let incoming = tokio::spawn(async move {
+            let conn = recv_ep.accept().await.unwrap().await.unwrap();
+            receive(&conn, &opts_r, rp, CancelToken::new()).await
+        });
+        let conn = connect(&p.sender, relay.addr).await.unwrap();
+        let plan = Arc::new(SendPlan::new(&[root.clone()]).unwrap());
+        let total = plan.manifest().total_bytes();
+        let sending = tokio::spawn({
+            let (conn, fp) = (conn.clone(), p.s_id.fingerprint());
+            let plan = plan.clone();
+            async move {
+                send(
+                    &conn,
+                    plan,
+                    &SendOptions::new("sender", fp),
+                    Progress::new(),
+                    CancelToken::new(),
+                )
+                .await
+            }
+        });
+        while r_progress.done_bytes.load(Ordering::Relaxed) < (total as f64 * frac) as u64 {
+            if incoming.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        relay.cut.store(true, Ordering::Relaxed); // the cable is pulled
+        let (sent, got) = (sending.await.unwrap(), incoming.await.unwrap());
+        if sent.is_ok() && got.is_ok() {
+            continue; // finished before the cut: nothing to resume
+        }
+        interrupted += 1;
+        assert!(
+            matches!(sent, Err(HopError::Connection(_))),
+            "sender: {sent:?}"
+        );
+        assert!(
+            matches!(got, Err(HopError::Connection(_))),
+            "receiver: {got:?}"
+        );
+        // The state folder is still there: an interruption keeps what arrived.
+        assert!(std::fs::read_dir(&dest).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".hop-")
+        }));
+        // The cable is back (a direct session, same identities).
+        let (sent, got) = run(&p, Arc::new(SendPlan::new(&[root.clone()]).unwrap()), &dest).await;
+        assert!(
+            sent.is_ok() && got.is_ok(),
+            "round {round}: {sent:?} / {got:?}"
+        );
+        assert!(
+            got.unwrap().resumed_bytes > 0,
+            "round {round} resumed nothing"
+        );
+        same_tree(&root, &dest.join("data"));
+    }
+    assert!(interrupted > 0, "no round was actually interrupted");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_by_the_receiving_user_deletes_the_partial_files() {
+    use std::sync::atomic::Ordering;
+    let s = Scratch::new("cancel");
+    let src = s.dir("src");
+    let dest = s.dir("dest");
+    std::fs::write(src.join("big.bin"), fill(64 * 1024 * 1024, 12)).unwrap();
+    let plan = Arc::new(SendPlan::new(&[src.join("big.bin")]).unwrap());
+    let p = pair(NetConfig::default());
+    let cancel = CancelToken::new();
+    let r_progress = Progress::new();
+    let (opts_r, recv_ep, rp, c2) = (
+        ReceiveOptions::new(&dest, "receiver", p.r_id.fingerprint()),
+        p.receiver.clone(),
+        r_progress.clone(),
+        cancel.clone(),
+    );
+    let incoming = tokio::spawn(async move {
+        let conn = recv_ep.accept().await.unwrap().await.unwrap();
+        receive(&conn, &opts_r, rp, c2).await
+    });
+    let conn = connect(&p.sender, p.recv_addr).await.unwrap();
+    let sending = tokio::spawn({
+        let (conn, fp) = (conn.clone(), p.s_id.fingerprint());
+        async move {
+            send(
+                &conn,
+                plan,
+                &SendOptions::new("sender", fp),
+                Progress::new(),
+                CancelToken::new(),
+            )
+            .await
+        }
+    });
+    while r_progress.done_bytes.load(Ordering::Relaxed) < 8 * 1024 * 1024 && !incoming.is_finished()
+    {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    cancel.cancel();
+    assert!(matches!(incoming.await.unwrap(), Err(HopError::Cancelled)));
+    let sent = sending.await.unwrap();
+    assert!(matches!(sent, Err(HopError::PeerCancelled)), "{sent:?}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        std::fs::read_dir(&dest).unwrap().count(),
+        0,
+        "partial files must be gone"
+    );
+}
+
+fn gb_from_env(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// 50,000 small files. Ignored by default (it is a measurement); run with
+/// `cargo test --release --test transfer fifty_thousand -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "a measurement; writes tens of thousands of files"]
+async fn fifty_thousand_small_files() {
+    let s = Scratch::new("small");
+    let src = s.dir("src");
+    let root = src.join("tree");
+    let n = gb_from_env("ATLAS_HOP_SMALL_FILES", 50_000);
+    let t0 = std::time::Instant::now();
+    for d in 0..(n / 500).max(1) {
+        let dir = root.join(format!("d{d:03}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..500 {
+            let len = 200 + ((d * 500 + i) * 7919) % 6000;
+            std::fs::write(
+                dir.join(format!("f{i:04}.dat")),
+                fill(len as usize, d * 500 + i),
+            )
+            .unwrap();
+        }
+    }
+    eprintln!("created {n} files in {:?}", t0.elapsed());
+    if let Some(keep) = std::env::var_os("ATLAS_HOP_KEEP_TREE") {
+        let _ = std::fs::remove_dir_all(&keep);
+        copy_tree(&root, &PathBuf::from(&keep));
+    }
+    let dest = s.dir("dest");
+    let p = pair(NetConfig::default());
+    let t = std::time::Instant::now();
+    let plan = Arc::new(SendPlan::new(&[root.clone()]).unwrap());
+    let walked = t.elapsed();
+    let (sent, got) = run(&p, plan, &dest).await;
+    let took = t.elapsed();
+    assert!(sent.is_ok() && got.is_ok(), "{sent:?} / {got:?}");
+    let got = got.unwrap();
+    eprintln!(
+        "{n} files, {} MB: walk {:?}, whole transfer {:?} ({:.0} files/s, {:.0} MB/s)",
+        got.bytes / 1_000_000,
+        walked,
+        took,
+        n as f64 / took.as_secs_f64(),
+        got.bytes as f64 / 1e6 / took.as_secs_f64()
+    );
+    same_tree(&root, &dest.join("tree"));
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let t = to.join(e.file_name());
+        if e.path().is_dir() {
+            copy_tree(&e.path(), &t);
+        } else {
+            std::fs::copy(e.path(), t).unwrap();
+        }
+    }
+}
+
+/// One big file (default 20 GB, `ATLAS_HOP_BIG_GB`), created without writing
+/// it all (a sparse file reads as zeros), with marker blocks that make each
+/// region different. Run with `--release -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "a measurement; moves tens of gigabytes"]
+async fn one_big_sparse_file() {
+    use std::io::{Seek, SeekFrom, Write};
+    let s = Scratch::new("big");
+    let src = s.dir("src");
+    let dest = s.dir("dest");
+    let size = gb_from_env("ATLAS_HOP_BIG_GB", 20) * 1_000_000_000 + 12_345;
+    let file = src.join("huge.bin");
+    {
+        let mut f = std::fs::File::create(&file).unwrap();
+        f.set_len(size).unwrap();
+        for k in 0..64u64 {
+            f.seek(SeekFrom::Start(k * (size / 64))).unwrap();
+            f.write_all(&fill(100_000, k)).unwrap();
+        }
+        f.seek(SeekFrom::Start(size - 4)).unwrap();
+        f.write_all(b"END!").unwrap();
+    }
+    let p = pair(NetConfig::default());
+    let plan = Arc::new(SendPlan::new(&[file.clone()]).unwrap());
+    let t = std::time::Instant::now();
+    let (sent, got) = run(&p, plan, &dest).await;
+    let took = t.elapsed();
+    assert!(sent.is_ok() && got.is_ok(), "{sent:?} / {got:?}");
+    eprintln!(
+        "{} bytes in {:?}: {:.0} MB/s",
+        size,
+        took,
+        size as f64 / 1e6 / took.as_secs_f64()
+    );
+    let out = dest.join("huge.bin");
+    assert_eq!(std::fs::metadata(&out).unwrap().len(), size);
+    use std::io::Read;
+    let (mut a, mut b) = (
+        std::fs::File::open(&file).unwrap(),
+        std::fs::File::open(&out).unwrap(),
+    );
+    for k in 0..64u64 {
+        let (mut x, mut y) = (vec![0u8; 100_000], vec![0u8; 100_000]);
+        a.seek(SeekFrom::Start(k * (size / 64))).unwrap();
+        b.seek(SeekFrom::Start(k * (size / 64))).unwrap();
+        a.read_exact(&mut x).unwrap();
+        b.read_exact(&mut y).unwrap();
+        assert!(x == y, "block {k}");
+    }
+}
+
+fn state_dir_of(dest: &Path) -> PathBuf {
+    std::fs::read_dir(dest)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".hop-")
+        })
+        .expect("an interrupted transfer leaves its state folder")
+}
+
+/// After a cut, damage what the receiver kept, then resume: the bytes that
+/// arrive must still be the source's. Bytes the journal claims are re-hashed
+/// from the part file, so damage there costs a resend, never a bad file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn damaged_state_is_never_trusted() {
+    let s = Scratch::new("damage");
+    let src = s.dir("src");
+    let root = src.join("data");
+    std::fs::create_dir_all(&root).unwrap();
+    let size = 40 * 1024 * 1024 + 7;
+    std::fs::write(root.join("big.bin"), fill(size, 21)).unwrap();
+    for (round, damage) in [
+        "flip a byte in every chunk",
+        "truncate the part",
+        "flip a byte in the journal",
+        "delete the journal",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dest = s.dir(&format!("dest{round}"));
+        let p = pair(NetConfig::default());
+        let plan = Arc::new(SendPlan::new(&[root.clone()]).unwrap());
+        let finished = run_and_cut(&p, plan, &dest, (size as f64 * 0.6) as u64).await;
+        assert!(!finished, "round {round}: the cut missed");
+        let dir = state_dir_of(&dest);
+        let part = dir.join("0.part");
+        match round {
+            0 => {
+                let f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&part)
+                    .unwrap();
+                for k in 0..11u64 {
+                    let at = k * 4 * 1024 * 1024 + 5;
+                    let mut b = [0u8; 1];
+                    atlas_hop::fsx::read_exact_at(&f, &mut b, at).unwrap();
+                    atlas_hop::fsx::write_all_at(&f, &[b[0] ^ 0x55], at).unwrap();
+                }
+            }
+            1 => std::fs::OpenOptions::new()
+                .write(true)
+                .open(&part)
+                .unwrap()
+                .set_len(size as u64 / 2)
+                .unwrap(),
+            2 => {
+                let j = dir.join("journal");
+                let mut bytes = std::fs::read(&j).unwrap();
+                let mid = bytes.len() / 2;
+                bytes[mid] ^= 0x01;
+                std::fs::write(&j, bytes).unwrap();
+            }
+            _ => std::fs::remove_file(dir.join("journal")).unwrap(),
+        }
+        let plan = Arc::new(SendPlan::new(&[root.clone()]).unwrap());
+        let (sent, got) = run(&p, plan, &dest).await;
+        assert!(sent.is_ok() && got.is_ok(), "{damage}: {sent:?} / {got:?}");
+        eprintln!(
+            "{damage}: resumed {} bytes",
+            got.as_ref().unwrap().resumed_bytes
+        );
+        if round < 2 {
+            assert_eq!(
+                got.unwrap().resumed_bytes,
+                0,
+                "{damage}: damaged chunks must not be trusted"
+            );
+        }
+        let dest_data = if round == 3 {
+            // With no journal the receiver starts fresh; the old top-level
+            // folder is not touched, so the new copy is numbered.
+            dest.join("data (2)")
+        } else {
+            dest.join("data")
+        };
+        same_tree(&root, &dest_data);
+    }
+}
+
+/// A peer the policy does not list cannot complete a handshake, in either
+/// direction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pinning_refuses_unlisted_peers_both_ways() {
+    use atlas_hop::tls::AllowList;
+    let lo: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let cfg = NetConfig::default();
+    let (a, b, stranger) = (
+        Identity::generate().unwrap(),
+        Identity::generate().unwrap(),
+        Identity::generate().unwrap(),
+    );
+    // The client lists a stranger, not the server: the client refuses the server.
+    let server = endpoint(&b, Arc::new(AllowAll), lo, cfg).unwrap();
+    let client = endpoint(
+        &a,
+        Arc::new(AllowList(vec![stranger.fingerprint()])),
+        lo,
+        cfg,
+    )
+    .unwrap();
+    let addr = server.local_addr().unwrap();
+    let accepting = tokio::spawn({
+        let server = server.clone();
+        async move {
+            if let Some(i) = server.accept().await {
+                let _ = i.await;
+            }
+        }
+    });
+    assert!(
+        connect(&client, addr).await.is_err(),
+        "client must refuse an unlisted server"
+    );
+    accepting.abort();
+    // The server lists a stranger, not the client: it refuses the client.
+    let server = endpoint(
+        &b,
+        Arc::new(AllowList(vec![stranger.fingerprint()])),
+        lo,
+        cfg,
+    )
+    .unwrap();
+    let client = endpoint(&a, Arc::new(AllowAll), lo, cfg).unwrap();
+    let addr = server.local_addr().unwrap();
+    let accepting = tokio::spawn({
+        let server = server.clone();
+        async move { server.accept().await.unwrap().await }
+    });
+    // TLS 1.3 completes on the client first; the server then closes the
+    // connection, so the first use of it fails.
+    let used = match connect(&client, addr).await {
+        Err(_) => false,
+        Ok(conn) => {
+            let used = async {
+                let (mut tx, _rx) = conn.open_bi().await.ok()?;
+                tx.write_all(b"x").await.ok()?;
+                conn.closed().await;
+                Some(())
+            };
+            tokio::time::timeout(Duration::from_secs(3), used)
+                .await
+                .is_ok_and(|r| r.is_none())
+                || conn.close_reason().is_some()
+        }
+    };
+    assert!(
+        !matches!(accepting.await.unwrap(), Ok(_)),
+        "the server must not accept an unlisted client"
+    );
+    let _ = used;
+}

@@ -63,7 +63,8 @@ pub fn endpoint(
     cfg: NetConfig,
 ) -> Result<Endpoint, TlsError> {
     let t = transport(cfg);
-    let mut server = ServerConfig::with_crypto(Arc::new(tls::server_config(identity, policy.clone())?));
+    let mut server =
+        ServerConfig::with_crypto(Arc::new(tls::server_config(identity, policy.clone())?));
     server.transport_config(t.clone());
     let mut ep = Endpoint::server(server, bind).map_err(|e| TlsError(e.to_string()))?;
     let mut client = ClientConfig::new(Arc::new(tls::client_config(identity, policy)?));
@@ -76,7 +77,10 @@ pub fn endpoint(
 ///
 /// # Errors
 /// The connection error as text.
-pub async fn connect(ep: &Endpoint, addr: SocketAddr) -> Result<quinn::Connection, crate::session::HopError> {
+pub async fn connect(
+    ep: &Endpoint,
+    addr: SocketAddr,
+) -> Result<quinn::Connection, crate::session::HopError> {
     ep.connect(addr, SERVER_NAME)
         .map_err(|e| crate::session::HopError::Connection(e.to_string()))?
         .await

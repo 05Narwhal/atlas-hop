@@ -25,7 +25,7 @@ use crate::fsx::read_exact_at;
 use crate::plan::SendPlan;
 use crate::session::{
     CLOSE_CANCELLED, CLOSE_DONE, CancelToken, FrameReader, HopError, Progress, chunk_offset,
-    write_frame, write_raw,
+    stream_ended, write_frame, write_raw,
 };
 use crate::tls::Fingerprint;
 use crate::{PROTOCOL_VERSION, chunk_count, chunk_len, file_hash};
@@ -171,7 +171,9 @@ impl Shared {
         };
         let done = match aggs.get_mut(&file) {
             Some(agg) => {
-                if let Some(slot) = usize::try_from(index).ok().and_then(|i| agg.hashes.get_mut(i))
+                if let Some(slot) = usize::try_from(index)
+                    .ok()
+                    .and_then(|i| agg.hashes.get_mut(i))
                 {
                     *slot = hash;
                 }
@@ -210,7 +212,9 @@ fn read_job(shared: &Shared, cache: &FileCache) -> Result<Option<ChunkRead>, Hop
         .ok_or(Error::NoSuchChunk)?;
     let name = entry.path.clone();
     let file = {
-        let mut slot = cache.lock().map_err(|_| HopError::Connection("poisoned".into()))?;
+        let mut slot = cache
+            .lock()
+            .map_err(|_| HopError::Connection("poisoned".into()))?;
         match slot.as_ref() {
             Some((f, h)) if *f == job.file => h.clone(),
             _ => {
@@ -230,7 +234,8 @@ fn read_job(shared: &Shared, cache: &FileCache) -> Result<Option<ChunkRead>, Hop
         .and_then(|n| n.checked_add(HASH_LEN))
         .ok_or(Error::Invalid("chunk length"))?;
     let mut frame = vec![0u8; total];
-    let payload = u32::try_from(total - HEADER_LEN).map_err(|_| Error::Invalid("length"))?;
+    let payload =
+        u32::try_from(total.saturating_sub(HEADER_LEN)).map_err(|_| Error::Invalid("length"))?;
     let (head, rest) = frame.split_at_mut(CHUNK_PREFIX);
     head.get_mut(0).map(|b| *b = CHUNK_KIND);
     head.get_mut(1..5)
@@ -293,14 +298,22 @@ async fn worker(shared: Arc<Shared>, conn: quinn::Connection) -> Result<Done, Ho
                 stream = Some(conn.open_uni().await?);
             }
             if let Some(s) = stream.as_mut() {
-                s.write_chunk(Bytes::from(frame)).await?;
+                if let Err(e) = s.write_chunk(Bytes::from(frame)).await {
+                    return Err(match e {
+                        // The receiver stopped reading: it may be going away
+                        // altogether (a cancel); the connection says which.
+                        quinn::WriteError::Stopped(_) => stream_ended(&conn).await,
+                        other => other.into(),
+                    });
+                }
             }
         }
         shared.progress.add_bytes(if job.send { len } else { 0 });
         shared.record(job.file, job.index, hash);
     }
     if let Some(mut s) = stream {
-        s.finish().map_err(|e| HopError::Connection(e.to_string()))?;
+        s.finish()
+            .map_err(|e| HopError::Connection(e.to_string()))?;
     }
     Ok(Done::Worker)
 }
@@ -323,10 +336,13 @@ async fn control_writer(
     Ok(Done::Writer(tx))
 }
 
-async fn control_reader(mut reader: FrameReader) -> Result<Done, HopError> {
+async fn control_reader(
+    mut reader: FrameReader,
+    conn: quinn::Connection,
+) -> Result<Done, HopError> {
     loop {
         let Some(h) = reader.next().await? else {
-            return Err(HopError::Connection("control stream ended".into()));
+            return Err(stream_ended(&conn).await);
         };
         match Frame::decode_payload(h.kind, &reader.buf)? {
             Frame::Finished { files, bytes } => return Ok(Done::Finished { files, bytes }),
@@ -390,9 +406,10 @@ async fn send_inner(
     progress
         .total_bytes
         .store(manifest.total_bytes(), std::sync::atomic::Ordering::Relaxed);
-    progress
-        .total_files
-        .store(manifest.file_count() as u64, std::sync::atomic::Ordering::Relaxed);
+    progress.total_files.store(
+        manifest.file_count() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
 
     let (mut tx, rx) = conn.open_bi().await?;
     write_frame(
@@ -428,12 +445,23 @@ async fn send_inner(
     let mut state = 0u8; // 0 hello, 1 reply, 2 resume
     loop {
         let Some(h) = reader.next().await? else {
-            return Err(HopError::Connection("control stream ended".into()));
+            return Err(stream_ended(conn).await);
         };
         match (state, Frame::decode_payload(h.kind, &reader.buf)?) {
-            (0, Frame::Hello { version, .. }) => {
+            (
+                0,
+                Frame::Hello {
+                    version,
+                    fingerprint,
+                    ..
+                },
+            ) => {
                 if version != PROTOCOL_VERSION {
                     return Err(HopError::Version(version));
+                }
+                // The hello names the certificate the peer must have presented.
+                if crate::tls::peer_fingerprint(conn) != Some(fingerprint) {
+                    return Err(Error::Invalid("hello fingerprint").into());
                 }
                 state = 1;
             }
@@ -513,7 +541,7 @@ async fn send_inner(
     // sees the channel close and ends the control stream.
     drop(shared);
     set.spawn(control_writer(tx, fd_rx));
-    set.spawn(control_reader(reader));
+    set.spawn(control_reader(reader, conn.clone()));
 
     let mut finished = None;
     let mut keep_open = None;

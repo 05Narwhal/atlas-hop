@@ -86,6 +86,17 @@ fn from_connection(e: &quinn::ConnectionError) -> HopError {
     }
 }
 
+/// The control stream ended without the protocol saying so. When the other end
+/// closed the whole connection (a cancel, a crash) the stream's end can reach
+/// us before the close does, so look at the connection for a moment to say
+/// why.
+pub(crate) async fn stream_ended(conn: &quinn::Connection) -> HopError {
+    match tokio::time::timeout(std::time::Duration::from_millis(1500), conn.closed()).await {
+        Ok(e) => from_connection(&e),
+        Err(_) => HopError::Connection("control stream ended".into()),
+    }
+}
+
 impl From<quinn::ConnectionError> for HopError {
     fn from(e: quinn::ConnectionError) -> Self {
         from_connection(&e)

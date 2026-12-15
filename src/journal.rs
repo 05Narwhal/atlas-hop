@@ -267,11 +267,14 @@ fn read_record(bytes: &[u8], at: usize) -> Option<(Record, usize)> {
 pub struct JournalWriter {
     file: File,
     buf: Vec<u8>,
+    last_flush: std::time::Instant,
 }
 
 impl JournalWriter {
     /// Buffered bytes that trigger a write.
     const FLUSH_AT: usize = 64 * 1024;
+    /// Longest a buffered record waits for the next record to push it out.
+    const MAX_AGE: std::time::Duration = std::time::Duration::from_millis(100);
 
     /// Starts a new journal in `file` (which must be empty) with its header.
     ///
@@ -290,6 +293,7 @@ impl JournalWriter {
         Self {
             file,
             buf: Vec::with_capacity(Self::FLUSH_AT.saturating_add(1024)),
+            last_flush: std::time::Instant::now(),
         }
     }
 
@@ -300,10 +304,22 @@ impl JournalWriter {
     pub fn push(&mut self, rec: &Record) -> std::io::Result<()> {
         rec.encode(&mut self.buf)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-        if self.buf.len() >= Self::FLUSH_AT {
+        // Written out when it is large or has waited a tenth of a second, so a
+        // killed process loses at most that much of the record.
+        if self.buf.len() >= Self::FLUSH_AT || self.last_flush.elapsed() >= Self::MAX_AGE {
             self.flush()?;
         }
         Ok(())
+    }
+
+    /// Buffers one record and writes the buffer now (one small write: used
+    /// for chunk records, each of which stands for megabytes of data).
+    ///
+    /// # Errors
+    /// As [`JournalWriter::push`].
+    pub fn push_now(&mut self, rec: &Record) -> std::io::Result<()> {
+        self.push(rec)?;
+        self.flush()
     }
 
     /// Writes the buffer to the file.
@@ -315,6 +331,7 @@ impl JournalWriter {
             self.file.write_all(&self.buf)?;
             self.buf.clear();
         }
+        self.last_flush = std::time::Instant::now();
         Ok(())
     }
 

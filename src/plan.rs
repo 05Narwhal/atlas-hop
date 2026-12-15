@@ -55,10 +55,9 @@ impl SendPlan {
         let mut sources = Vec::new();
         let mut skipped = Vec::new();
         for root in roots {
-            let name = root
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or_else(|| HopError::Destination(format!("{} has no usable name", root.display())))?;
+            let name = root.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+                HopError::Destination(format!("{} has no usable name", root.display()))
+            })?;
             walk(root, name, &mut entries, &mut sources, &mut skipped, true)?;
         }
         let mut pages = Vec::new();
@@ -187,7 +186,14 @@ fn walk(
                 continue;
             };
             let child_rel = format!("{rel}/{text}");
-            walk(&local.join(&name), &child_rel, entries, sources, skipped, false)?;
+            walk(
+                &local.join(&name),
+                &child_rel,
+                entries,
+                sources,
+                skipped,
+                false,
+            )?;
         }
     } else {
         skip(skipped, local, "not a regular file or folder");
