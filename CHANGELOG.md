@@ -1,8 +1,10 @@
 # Changelog
 
-## 26.2.0-a
+## Unreleased (not in the published 26.2.0-a)
 
 - Post-quantum key exchange: two peers of this version agree on the hybrid X25519MLKEM768. A peer built before this falls back to X25519, which is not post-quantum. The rustls provider is now `aws-lc-rs` instead of `ring`, so building needs a C compiler. Identities and pairings are unchanged.
+
+## 26.2.0-a
 
 - Unit H4: default chunk streams 4 to 8 (a folder of 50,000 small files went from about 480 to about 1,100 files/s on Windows; big files unchanged). Examples `hop_peer` (a command-line peer for hand tests between real processes) and `quic_raw` (raw QUIC ceiling with Hop's transport settings).
 
