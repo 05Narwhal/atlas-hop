@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerifier};
-use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms, ring};
+use rustls::crypto::{CryptoProvider, SupportedKxGroup, WebPkiSupportedAlgorithms, aws_lc_rs};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
@@ -203,12 +203,28 @@ impl PeerPolicy for AllowList {
     }
 }
 
-// rustls 0.23.48 deprecates the ring provider (no post-quantum key exchange).
-// It stays for now: ring is already in the app's build, aws-lc-rs would add a C
-// build. The move is a decision recorded in DESIGN.md and the progress note.
-#[allow(deprecated)]
+/// The key exchange policy, best first; both sides use it for incoming and
+/// outgoing connections.
+///
+/// `X25519MLKEM768` is the post-quantum hybrid: the session keys stay secret
+/// as long as either X25519 or ML-KEM-768 holds. Plain `X25519` is the fallback
+/// for a peer built before the hybrid: that session is encrypted and pinned
+/// like any other but is **not** post-quantum, so nothing may call it that.
+/// Refusing those peers later means deleting the `X25519` line.
+///
+/// The certificates and signatures are Ed25519, which is not post-quantum: the
+/// hybrid protects what is recorded today from being decrypted later, not the
+/// handshake against an attacker who already has a quantum computer.
+const KX_GROUPS: &[&dyn SupportedKxGroup] = &[
+    aws_lc_rs::kx_group::X25519MLKEM768,
+    aws_lc_rs::kx_group::X25519,
+];
+
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(ring::default_provider())
+    Arc::new(CryptoProvider {
+        kx_groups: KX_GROUPS.to_vec(),
+        ..aws_lc_rs::default_provider()
+    })
 }
 
 /// 32 random bytes from the TLS provider's generator.
@@ -365,8 +381,16 @@ pub fn server_config(
     id: &Identity,
     policy: Arc<dyn PeerPolicy>,
 ) -> Result<QuicServerConfig, TlsError> {
+    QuicServerConfig::try_from(server_tls(provider(), id, policy)?).map_err(err)
+}
+
+fn server_tls(
+    provider: Arc<CryptoProvider>,
+    id: &Identity,
+    policy: Arc<dyn PeerPolicy>,
+) -> Result<rustls::ServerConfig, TlsError> {
     let (chain, key) = chain_and_key(id);
-    let mut cfg = rustls::ServerConfig::builder_with_provider(provider())
+    let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(err)?
         .with_client_cert_verifier(Pinned::new(policy))
@@ -378,7 +402,7 @@ pub fn server_config(
     // connection runs the full handshake and the pin check.
     cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     cfg.send_tls13_tickets = 0;
-    QuicServerConfig::try_from(cfg).map_err(err)
+    Ok(cfg)
 }
 
 /// The TLS side of an outgoing connection.
@@ -389,8 +413,16 @@ pub fn client_config(
     id: &Identity,
     policy: Arc<dyn PeerPolicy>,
 ) -> Result<QuicClientConfig, TlsError> {
+    QuicClientConfig::try_from(client_tls(provider(), id, policy)?).map_err(err)
+}
+
+fn client_tls(
+    provider: Arc<CryptoProvider>,
+    id: &Identity,
+    policy: Arc<dyn PeerPolicy>,
+) -> Result<rustls::ClientConfig, TlsError> {
     let (chain, key) = chain_and_key(id);
-    let mut cfg = rustls::ClientConfig::builder_with_provider(provider())
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(err)?
         .dangerous()
@@ -399,7 +431,7 @@ pub fn client_config(
         .map_err(err)?;
     cfg.alpn_protocols = vec![ALPN.to_vec()];
     cfg.resumption = rustls::client::Resumption::disabled();
-    QuicClientConfig::try_from(cfg).map_err(err)
+    Ok(cfg)
 }
 
 /// The fingerprint of the certificate the peer of `conn` presented.
@@ -451,7 +483,9 @@ pub fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
     use super::*;
+    use rustls::{NamedGroup, quic};
 
     #[test]
     fn identity_round_trips_and_has_a_stable_fingerprint() {
@@ -486,6 +520,108 @@ mod tests {
         let mixed = Identity::from_der(a.cert_der().to_vec(), other.key_der().to_vec());
         assert!(Identity::from_file_bytes(&mixed.to_file_bytes()).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An identity file written by the `ring` build (26.2.0-a before the
+    /// hybrid key exchange). Changing the provider must not change who a
+    /// device is, or every pairing is lost. A throwaway key made for this test.
+    const RING_IDENTITY: &[&str] = &[
+        "484f504901210100003082011d3081d0a0030201020214790f0368ebe34cead60a81611cfb120fc3",
+        "81b1d2300506032b65703021311f301d06035504030c16726367656e2073656c66207369676e6564",
+        "20636572743020170d3735303130313030303030305a180f34303936303130313030303030305a30",
+        "21311f301d06035504030c16726367656e2073656c66207369676e65642063657274302a30050603",
+        "2b6570032100790c51af3b3ef294eb216080d8fb19b85e193dddfcaaa004e3f1312cd8567857a318",
+        "301630140603551d11040d300b8209686f702e6c6f63616c300506032b65700341001913e826ba62",
+        "75134de04e9a817c4d855b6b7a4a49e6d015be6334fe5a01299d5b9447ecc23804ec8590597d38d4",
+        "280fa1266c963ed7128895fcf7df8293cc02530000003051020101300506032b657004220420db16",
+        "c65cb4672066fca5acbc50c45740b3386681c0d8226bee27195e917d7794812100790c51af3b3ef2",
+        "94eb216080d8fb19b85e193dddfcaaa004e3f1312cd856785739b5ad683d0f7f89",
+    ];
+
+    #[test]
+    fn an_identity_made_with_ring_keeps_its_fingerprint() {
+        let text = RING_IDENTITY.concat();
+        let bytes: Vec<u8> = (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect();
+        // Loading builds a server configuration, so the key must load too.
+        let id = Identity::from_file_bytes(&bytes).unwrap();
+        assert_eq!(
+            hex(&id.fingerprint()),
+            "0cebf08bd2797a826840ebffcc5a8f01a9a070e97f12c49e8a735777137caed5"
+        );
+    }
+
+    /// What rustls's `ring` provider offered before the hybrid: the groups of
+    /// every Hop built before it.
+    fn older_peer() -> Arc<CryptoProvider> {
+        use aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519};
+        Arc::new(CryptoProvider {
+            kx_groups: vec![X25519, SECP256R1, SECP384R1],
+            ..aws_lc_rs::default_provider()
+        })
+    }
+
+    /// Runs the TLS 1.3 handshake of a QUIC connection between the two sides'
+    /// real configurations, in memory, and gives the key exchange group both
+    /// agreed on. (quinn does not report the group.)
+    fn negotiated(server: Arc<CryptoProvider>, client: Arc<CryptoProvider>) -> NamedGroup {
+        let (a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let pin_b = Arc::new(AllowList(vec![b.fingerprint()]));
+        let pin_a = Arc::new(AllowList(vec![a.fingerprint()]));
+        let scfg = Arc::new(server_tls(server, &a, pin_b).unwrap());
+        let ccfg = Arc::new(client_tls(client, &b, pin_a).unwrap());
+        let name = ServerName::try_from(crate::net::SERVER_NAME).unwrap();
+        let out = quic::ClientConnection::new(ccfg, quic::Version::V1, name, vec![]);
+        let mut out = quic::Connection::from(out.unwrap());
+        let inc = quic::ServerConnection::new(scfg, quic::Version::V1, vec![]);
+        let mut inc = quic::Connection::from(inc.unwrap());
+        // One `write_hs` call gives the bytes of one encryption level, and
+        // the peer has to read them before it sees the next level's.
+        // `read_hs_in_space`, its replacement, is not in every 0.23 rustls.
+        #[allow(deprecated)]
+        let pass = |from: &mut quic::Connection, to: &mut quic::Connection| {
+            let mut bytes = Vec::new();
+            let _ = from.write_hs(&mut bytes);
+            if !bytes.is_empty() {
+                to.read_hs(&bytes).unwrap();
+            }
+        };
+        for _ in 0..10 {
+            pass(&mut out, &mut inc);
+            pass(&mut inc, &mut out);
+        }
+        assert!(!out.is_handshaking() && !inc.is_handshaking());
+        // Both pins were checked: each end has the other's certificate.
+        let peer = |c: Option<&[CertificateDer<'_>]>| fingerprint_of(c.unwrap()[0].as_ref());
+        assert_eq!(peer(out.peer_certificates()), a.fingerprint());
+        assert_eq!(peer(inc.peer_certificates()), b.fingerprint());
+        // The pairing code is bound to the same exporter on both ends.
+        let one = out
+            .export_keying_material([0u8; 32], b"test", None)
+            .unwrap();
+        let two = inc
+            .export_keying_material([0u8; 32], b"test", None)
+            .unwrap();
+        assert_eq!(one, two);
+        let group = out.negotiated_key_exchange_group().unwrap().name();
+        assert_eq!(group, inc.negotiated_key_exchange_group().unwrap().name());
+        group
+    }
+
+    #[test]
+    fn two_current_peers_use_the_post_quantum_hybrid() {
+        assert_eq!(
+            negotiated(provider(), provider()),
+            NamedGroup::X25519MLKEM768
+        );
+    }
+
+    #[test]
+    fn an_older_peer_falls_back_to_x25519_in_both_directions() {
+        assert_eq!(negotiated(provider(), older_peer()), NamedGroup::X25519);
+        assert_eq!(negotiated(older_peer(), provider()), NamedGroup::X25519);
     }
 
     #[test]

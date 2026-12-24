@@ -4,7 +4,7 @@
 
 Hop moves files and folders of any size over the local network: QUIC transport, pinned device certificates, chunk hashes, and a journal so any interruption resumes from the last verified chunk. The design is in [`DESIGN.md`](DESIGN.md).
 
-**Status: 26.2.0-a is pre-release.** The wire parsers and the transfer engine are here: send and receive over QUIC with pinned mutual TLS, per-chunk hashing, and resume from a journal after any interruption. Discovery (mDNS announce and browse), pairing by a 6-digit code (commit-reveal over the TLS exporter, both users confirm), the trusted-device list, the visibility setting and per-offer consent are here too, behind `service::Service`: an unpaired device can do nothing but pair.
+**Status: 26.2.0-a is pre-release.** The wire parsers and the transfer engine are here: send and receive over QUIC with pinned mutual TLS (key exchange: the post-quantum hybrid X25519MLKEM768 between two peers that have it, plain X25519 with an older one), per-chunk hashing, and resume from a journal after any interruption. Discovery (mDNS announce and browse), pairing by a 6-digit code (commit-reveal over the TLS exporter, both users confirm), the trusted-device list, the visibility setting and per-offer consent are here too, behind `service::Service`: an unpaired device can do nothing but pair.
 
 ## What is here
 
@@ -39,6 +39,8 @@ assert!(manifest.check_target(TargetPolicy::WINDOWS).is_empty());
 [dependencies]
 atlas-hop = "26.2.0-a"
 ```
+
+Building needs a C compiler (the TLS library, AWS-LC, is C).
 
 ## Licence
 
