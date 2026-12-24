@@ -14,7 +14,7 @@ authors = ["Julian A. Loy"]
 
 [dependencies]
 # Case and normalisation folding, to find names that collide on a case-insensitive receiver.
-atlas-casefold = { version = "26.1.1-a", path = "../atlas-casefold" }
+atlas-casefold = { version = "26.2.0-a", path = "../atlas-casefold" }
 # QUIC. Ring as the crypto provider (already in the app's lock; aws-lc-rs would add a C build).
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
