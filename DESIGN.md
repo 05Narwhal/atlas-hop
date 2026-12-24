@@ -16,9 +16,9 @@ journal     per-file verified-chunk record, resume          (H1)
 
 | Crate | Version checked 2026-12-15 | Licence | Use | Decision |
 |---|---|---|---|---|
-| `quinn` | 0.11.12 (2026-09-14) | MIT OR Apache-2.0 | QUIC | Added in H1; already in the app's `Cargo.lock`. Features: `runtime-tokio`, `rustls-ring` only. |
-| `rustls` | 0.23.49 (0.23.46 in the app's lock: 2026-10-14) | Apache-2.0 OR ISC OR MIT | TLS 1.3, pinned certificates | Added in H1; `ring` and `std` features only. |
-| `ring` | 0.17.14 (2025-03-11) | Apache-2.0 AND ISC | rustls crypto provider | **Decided by Julian, 2026-12-15: keep ring for now** (the aws-lc-rs switch was built and the whole suite passed with it, so it stays three feature lines and one function when wanted). Already in the app's lock, GPL-compatible, no C build. But its last release is 21 months old (rule 7 asks for 18) and rustls 0.23.48 deprecates its provider (no post-quantum key exchange). The alternative is `aws-lc-rs` 1.20 (ISC AND Apache-2.0 OR ISC; `aws-lc-sys` ISC AND Apache-2.0 AND MIT AND BSD-3-Clause, all GPL-compatible), maintained (2026-12-12), post-quantum capable, but a C build. The switch is the three feature lists in `Cargo.toml` and `tls::provider()`. |
+| `quinn` | 0.11.12 (2026-09-14) | MIT OR Apache-2.0 | QUIC | Added in H1; already in the app's `Cargo.lock`. Features: `runtime-tokio`, `rustls-aws-lc-rs` only. |
+| `rustls` | 0.23.49 (0.23.46 in the app's lock: 2026-10-14) | Apache-2.0 OR ISC OR MIT | TLS 1.3, pinned certificates | Added in H1; `aws_lc_rs` and `std` features only. |
+| `aws-lc-rs` | 1.20.0 (2026-12-12) | ISC AND Apache-2.0 OR ISC (`aws-lc-sys`: ISC AND Apache-2.0 AND MIT AND BSD-3-Clause) | rustls crypto provider | Replaced `ring` on 2026-12-24 (Y6 unit BG4), which has no post-quantum key exchange. All GPL-compatible. A C build: it needs a C compiler on every platform; on Windows x86-64 it uses the prebuilt NASM objects the crate ships, so NASM need not be installed. `ring` is still built for `rcgen`, which makes the identity certificate. |
 | `rcgen` | 0.14.12 (2026-12-07) | MIT OR Apache-2.0 | Self-signed certificate, Ed25519 key | **Replaces `ed25519-dalek`**: the identity key *is* the TLS certificate key, so no second signature library is needed. |
 | `blake3` | 1.8.9 (1.8.7: 2026-08-20) | CC0-1.0 OR Apache-2.0 | Chunk, file, manifest and id hashes | Added in H1. |
 | `tokio` | 1.54.2 (1.54.1: 2026-10-21) | MIT | The runtime quinn runs on | Added in H1; `rt-multi-thread`, `sync`, `time`, `net`, `io-util`, `macros`. The engine owns its runtime (`node::Node`), so the app's API stays blocking. |
@@ -101,6 +101,14 @@ The receiver's policy comes from the volume it writes to (the engine's capabilit
 **Not in H1:** sparse-aware transfer (a 20 GB file of zeros sends 20 GB), symbolic links (skipped and listed in `SendPlan::skipped`), preserving permissions or extended attributes, internet reach, more than one transfer per connection.
 
 **API.** `node::Node` (blocking, owns a runtime and an endpoint: `send(addr, roots)` and `accept(ReceiveOptions)` return a `Transfer` with `progress()`, `cancel()`, `is_finished()` and `wait()`; never call `wait` on the UI thread). The async core is `send::send`, `recv::receive` over any `quinn::Connection`, `net::endpoint` and `tls`.
+
+## Key exchange: a post-quantum hybrid, with a fallback
+
+Both sides offer, best first, `X25519MLKEM768` and then plain `X25519` (`tls::KX_GROUPS`, the one place the policy is). Two peers of this version agree on the hybrid: what an eavesdropper records today cannot be decrypted later unless both X25519 and ML-KEM-768 break. A peer built before the hybrid has no ML-KEM, so the pair falls back to `X25519` and transfers as it did before (Julian, 2026-12-24). That session is **not** post-quantum, and no text may call it that. Pairing, the pinned certificates, the exporter-bound code and the frames are the same on both paths, so the ALPN and the protocol version did not change. Refusing older peers later means deleting one line; such a peer then fails the handshake with alert 40, which `session` already reports as not paired, so that change also needs a clearer message.
+
+Not covered: the identity keys and handshake signatures are Ed25519. An attacker who has a quantum computer **during** a handshake could impersonate a paired device.
+
+Identities made before the switch load unchanged and keep their fingerprint, so nobody has to pair again (a test holds one made with `ring`).
 
 ## Pairing, trust and the listener (built in H2)
 

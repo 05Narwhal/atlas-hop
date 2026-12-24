@@ -15,9 +15,10 @@ authors = ["Julian A. Loy"]
 [dependencies]
 # Case and normalisation folding, to find names that collide on a case-insensitive receiver.
 atlas-casefold = { version = "26.2.0-a", path = "../atlas-casefold" }
-# QUIC. Ring as the crypto provider (already in the app's lock; aws-lc-rs would add a C build).
-quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+# QUIC, with aws-lc-rs as the crypto provider: it has the post-quantum hybrid X25519MLKEM768 (ring
+# has not). AWS-LC (ISC AND Apache-2.0, MIT and BSD parts) is a C build.
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
 # The identity: a self-signed Ed25519 certificate.
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring"] }
 # Chunk, file and manifest hashes.
