@@ -130,13 +130,13 @@ pub struct ResumeEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame<'a> {
     /// First frame each way: protocol version, device name, the sender's
-    /// certificate fingerprint (BLAKE3 of the public key).
+    /// certificate fingerprint (BLAKE3 of the certificate).
     Hello {
         /// [`crate::PROTOCOL_VERSION`] of the sender.
         version: u16,
         /// Human-readable device name.
         name: &'a str,
-        /// BLAKE3 hash of the sender's SubjectPublicKeyInfo.
+        /// BLAKE3 hash of the sender's certificate (DER).
         fingerprint: [u8; HASH_LEN],
     },
     /// Part of the manifest.
@@ -198,7 +198,8 @@ pub enum Frame<'a> {
         name: &'a str,
         /// The sender's certificate fingerprint (must be the TLS peer's).
         fingerprint: [u8; HASH_LEN],
-        /// `BLAKE3(domain, nonce)` of the nonce a [`Frame::PairReveal`] shows later.
+        /// A keyed hash over the sender's fingerprint, this TLS session and the
+        /// nonce a [`Frame::PairReveal`] shows later.
         commit: [u8; HASH_LEN],
     },
     /// The nonce a [`Frame::PairCommit`] committed to.

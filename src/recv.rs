@@ -104,8 +104,7 @@ impl ReceiveOptions {
 
 impl ReceiveOptions {
     /// Accepts every offer. Only for tests and tools that have already
-    /// decided whom to trust: the application's receive path goes through the
-    /// [`crate::service::Service`], which asks the user.
+    /// decided whom to trust: [`crate::service::Service`] asks the user.
     #[must_use]
     pub fn accept_all(mut self) -> Self {
         self.consent = Arc::new(|_| ReplyCode::Accept);
@@ -622,8 +621,8 @@ fn finished_file_ok(shared: &Shared, file: u32, claimed: &[u8; HASH_LEN], full: 
 }
 
 /// Receives one offer over `conn` into `opts.dest`. **No pairing gate:** who
-/// may connect is the caller's business (tests and tools); the application
-/// goes through [`crate::service::Service`]. The sender must be running
+/// may connect is the caller's business (tests and tools); other programs
+/// should use [`crate::service::Service`]. The sender must be running
 /// [`crate::send::send`].
 ///
 /// # Errors

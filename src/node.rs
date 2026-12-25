@@ -3,8 +3,8 @@
 
 //! A blocking, thread-safe front for the engine: a [`Node`] owns a runtime and
 //! a UDP endpoint, and every transfer is a [`Transfer`] handle that can be
-//! polled, cancelled and waited for from any thread. The application never
-//! sees async code.
+//! polled, cancelled and waited for from any thread. The caller never sees
+//! async code.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -22,7 +22,7 @@ use crate::tls::{Identity, PeerPolicy, TlsError};
 
 /// A running Hop endpoint. **No pairing gate:** it admits peers by whatever
 /// [`PeerPolicy`] it is given and consents as [`ReceiveOptions`] say. For tests
-/// and tools; the application uses [`crate::service::Service`].
+/// and tools; other programs should use [`crate::service::Service`].
 pub struct Node {
     rt: Runtime,
     endpoint: quinn::Endpoint,

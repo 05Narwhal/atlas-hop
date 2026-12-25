@@ -8,8 +8,7 @@
 //! the resume [`journal`]. On them stand the engine ([`send`], [`recv`],
 //! [`net`], [`tls`], and the blocking [`node::Node`]). Discovery ([`discover`]),
 //! pairing ([`pair`]), trust ([`trust`]) and the listener that enforces them
-//! ([`service::Service`]) sit on top.
-//! See `DESIGN.md`.
+//! ([`service::Service`]) sit on top. The guide below covers each topic.
 //!
 //! ```
 //! use atlas_hop::manifest::{Entry, ManifestBuilder};
@@ -22,7 +21,7 @@
 //! # Ok(())
 //! # }
 //! ```
-
+#![doc = include_str!("../docs/guide.md")]
 #![forbid(unsafe_code)]
 #![deny(
     clippy::arithmetic_side_effects,

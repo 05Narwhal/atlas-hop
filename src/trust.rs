@@ -98,7 +98,7 @@ impl From<std::io::Error> for TrustError {
 }
 
 /// The trusted devices and the visibility, shared by the listener, the
-/// pairing code and the app (hold it in an `Arc`).
+/// pairing code and your program (hold it in an `Arc`).
 pub struct TrustStore {
     devices: RwLock<Vec<TrustedDevice>>,
     visibility: AtomicU8,
@@ -115,7 +115,7 @@ impl std::fmt::Debug for TrustStore {
 }
 
 impl TrustStore {
-    /// An empty store that is never saved (tests, and apps that persist it
+    /// An empty store that is never saved (tests, and programs that persist it
     /// themselves with [`TrustStore::to_bytes`]).
     #[must_use]
     pub fn in_memory(visibility: Visibility) -> Self {
@@ -154,7 +154,8 @@ impl TrustStore {
     }
 
     /// Changes who may reach this device (takes effect on the next
-    /// handshake; the app also tells discovery to re-announce).
+    /// handshake; [`crate::service::Service::set_visibility`] also updates the
+    /// announcement).
     pub fn set_visibility(&self, v: Visibility) {
         self.visibility.store(v.to_u8(), Ordering::SeqCst);
     }
@@ -307,7 +308,7 @@ impl TrustStore {
         Ok(())
     }
 
-    /// The store as bytes (for an app that keeps it inside its own settings).
+    /// The store as bytes (for a program that keeps it inside its own settings).
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         encode(&self.list())

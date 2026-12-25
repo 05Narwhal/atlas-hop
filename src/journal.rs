@@ -11,7 +11,7 @@
 //! and stops quietly at the first record whose check does not match (a torn
 //! tail is normal, not an error). Even what it accepts is only a *claim*: the
 //! receiver re-hashes each claimed chunk from the part file before relying on
-//! it (see `DESIGN.md`).
+//! it.
 //!
 //! Record: `kind u8 | len u16 | payload | check 8`, where `check` is the first
 //! eight bytes of the BLAKE3 hash of everything before it in the record.

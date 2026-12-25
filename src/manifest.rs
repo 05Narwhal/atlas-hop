@@ -5,8 +5,9 @@
 //!
 //! It travels as a sequence of page frames (so 50,000 files do not need a
 //! 50,000-entry frame) and an end frame with the totals. [`ManifestBuilder`]
-//! assembles the pages on the receiving side and refuses anything unsafe:
-//! see `DESIGN.md` for the full list. Chunk hashes are *not* in the manifest:
+//! assembles the pages on the receiving side and refuses anything unsafe: bad
+//! paths, duplicates, a file that is also a folder, sizes that overflow, totals
+//! that do not add up and too many entries. Chunk hashes are *not* in the manifest:
 //! they travel with the chunks, so a sender starts sending at once.
 
 use std::collections::HashMap;

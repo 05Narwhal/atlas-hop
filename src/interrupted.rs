@@ -11,7 +11,7 @@
 //! lists what is left in a download folder and discards one transfer's state
 //! on request. Finished files are never touched.
 //!
-//! Nothing here runs by itself: the app decides when to offer the clean-up.
+//! Nothing here runs by itself: the caller decides when to offer the clean-up.
 
 use std::fs::{self, OpenOptions};
 use std::io;
@@ -101,8 +101,8 @@ fn folder_bytes(dir: &Path) -> u64 {
 }
 
 /// Lists the interrupted transfers in `dest`: state folders that no running
-/// session holds. Cheap (one directory listing and the state folders), so the
-/// app may call it when it opens the downloads view.
+/// session holds. Cheap (one directory listing and the state folders), so it
+/// can be called each time a downloads view opens.
 ///
 /// # Errors
 /// The folder cannot be read.

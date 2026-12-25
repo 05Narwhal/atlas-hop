@@ -57,7 +57,7 @@ pub enum Decision {
     Decline,
 }
 
-/// What the application provides: the pairing dialogs ([`PairUi`]) and the
+/// What your program provides: the pairing dialogs ([`PairUi`]) and the
 /// receive sheet. Every method may block; each runs on its own thread.
 pub trait ServiceUi: PairUi {
     /// A trusted device offers files. Not called for a device set to
@@ -65,8 +65,9 @@ pub trait ServiceUi: PairUi {
     fn offer(&self, from: &TrustedDevice, offer: &Offer) -> Decision;
     /// A pairing this device answered has finished and `device` is trusted.
     fn paired(&self, _device: &TrustedDevice) {}
-    /// An accepted offer starts; show it in the transfers list. Call
-    /// `cancel.cancel()` to stop it.
+    /// A paired device has opened a transfer. This comes before the offer is
+    /// asked (and before it is accepted), and the transfer waits for this call
+    /// to return. Call `cancel.cancel()` to stop it.
     fn receive_started(
         &self,
         _from: &TrustedDevice,

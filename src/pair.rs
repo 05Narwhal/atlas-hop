@@ -23,7 +23,7 @@
 //! ```
 //!
 //! Each side stores the other's fingerprint only when **both** users said
-//! yes. See `DESIGN.md` ("Pairing") for the attacks this is built against.
+//! yes.
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;

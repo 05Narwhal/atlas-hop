@@ -31,7 +31,10 @@ pub type Fingerprint = [u8; HASH_LEN];
 
 /// Why an identity or a TLS configuration could not be made.
 #[derive(Debug)]
-pub struct TlsError(pub String);
+pub struct TlsError(
+    /// What went wrong, as text.
+    pub String,
+);
 
 impl std::fmt::Display for TlsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -161,8 +164,8 @@ impl Identity {
         &self.cert
     }
 
-    /// The private key, PKCS#8 DER. Store it with the app's settings and
-    /// never send it.
+    /// The private key, PKCS#8 DER. Store it with your settings and never
+    /// send it.
     #[must_use]
     pub fn key_der(&self) -> &[u8] {
         &self.key
@@ -195,7 +198,10 @@ impl PeerPolicy for AllowAll {
 
 /// Lets through exactly the listed fingerprints.
 #[derive(Debug, Clone)]
-pub struct AllowList(pub Vec<Fingerprint>);
+pub struct AllowList(
+    /// The fingerprints that may connect.
+    pub Vec<Fingerprint>,
+);
 
 impl PeerPolicy for AllowList {
     fn allow(&self, fingerprint: &Fingerprint) -> bool {

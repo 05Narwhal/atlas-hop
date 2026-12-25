@@ -115,7 +115,10 @@ pub fn usable_addr(ip: &IpAddr) -> bool {
 
 /// Failure to start discovery (no network, or the OS refused the sockets).
 #[derive(Debug)]
-pub struct DiscoveryError(pub String);
+pub struct DiscoveryError(
+    /// What went wrong, as text.
+    pub String,
+);
 
 impl std::fmt::Display for DiscoveryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
